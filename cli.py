@@ -12,8 +12,10 @@ from indexer import (
     DEFAULT_JINA_HF_MODEL,
     DEFAULT_JINA_OLLAMA_MODEL,
     OLLAMA_BASE_URL,
+    clean_caches,
     get_http_session,
     index_repository,
+    list_caches,
     search_repository,
 )
 from summarizer import (
@@ -28,6 +30,8 @@ app = typer.Typer(
     help="Local RAG — 100% Local Hybrid Codebase Explorer (Jina Embeddings + Qwen3.5-4B on Ollama)",
     add_completion=False,
 )
+cache_app = typer.Typer(help="Manage local SQLite RAG index caches.")
+app.add_typer(cache_app, name="cache")
 console = Console()
 
 
@@ -109,6 +113,7 @@ def index_cmd(
     table.add_column("Value", style="bold white")
     table.add_row("Repository Root", stats.repo_root)
     table.add_row("Index Database", stats.db_path)
+    table.add_row("Sync Mode", stats.sync_mode)
     table.add_row("Embedder Backend", stats.backend_used)
     table.add_row("Total Code Files", str(stats.total_files))
     table.add_row("Updated / New Files", str(stats.indexed_files))
@@ -140,8 +145,9 @@ def search_cmd(
     )
     for idx, hit in enumerate(hits, 1):
         ext = Path(hit.file_path).suffix.lstrip(".") or "text"
+        sym_part = f" [{hit.symbol}]" if hit.symbol else ""
         header = (
-            f"#{idx} {hit.file_path}:{hit.start_line}-{hit.end_line} "
+            f"#{idx} {hit.file_path}:{hit.start_line}-{hit.end_line}{sym_part} "
             f"(hybrid={hit.hybrid_score:.4f}, semantic={hit.semantic_score:.4f})"
         )
         syntax = Syntax(
@@ -212,6 +218,50 @@ def map_cmd(
         model=model,
     )
     console.print(Panel(md_content, title=f"Generated {out_path.name}", border_style="green"))
+
+
+@cache_app.command("list")
+def cache_list_cmd() -> None:
+    """List all cached SQLite RAG index databases."""
+    items = list_caches()
+    if not items:
+        console.print("[yellow]No cached index databases found.[/yellow]")
+        return
+
+    table = Table(title="Local RAG Index Caches", show_header=True)
+    table.add_column("Database", style="cyan", no_wrap=True)
+    table.add_column("Schema", style="magenta", justify="center")
+    table.add_column("Files", justify="right")
+    table.add_column("Chunks", justify="right")
+    table.add_column("Size", style="green", justify="right")
+    table.add_column("Repository Root", style="white")
+
+    for item in items:
+        table.add_row(
+            item["db_name"],
+            f"v{item['schema_version']}",
+            str(item["file_count"]),
+            str(item["chunk_count"]),
+            item["size_human"],
+            item["repo_root"],
+        )
+    console.print(table)
+
+
+@cache_app.command("clean")
+def cache_clean_cmd(
+    repo: Optional[str] = typer.Option(None, "--repo", "-r", help="Delete cache for a specific repository"),
+    all_caches: bool = typer.Option(False, "--all", help="Delete all cached index databases"),
+) -> None:
+    """Delete one or all cached SQLite index databases."""
+    if not repo and not all_caches:
+        console.print("[red]Specify --repo <path> or --all.[/red]")
+        raise typer.Exit(code=1)
+
+    res = clean_caches(repo_path=repo, clean_all=all_caches)
+    console.print(
+        f"[green]Deleted {res['deleted_count']} cache(s), freed {res['freed_human']}.[/green]"
+    )
 
 
 if __name__ == "__main__":

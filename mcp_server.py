@@ -4,12 +4,12 @@ import traceback
 from pathlib import Path
 from typing import Any, Dict
 
-from indexer import index_repository, search_repository
+from indexer import clean_caches, index_repository, list_caches, search_repository
 from summarizer import generate_project_map, summarize_search_hits
 
 SERVER_INFO = {
     "name": "local-rag",
-    "version": "1.0.0",
+    "version": "2.0.0",
 }
 
 TOOLS = [
@@ -97,6 +97,30 @@ TOOLS = [
             "required": ["repo_path"],
         },
     },
+    {
+        "name": "local_rag_cache",
+        "description": "List or clean local SQLite RAG index caches.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "clean"],
+                    "description": "Whether to list existing caches or clean/delete caches.",
+                },
+                "repo_path": {
+                    "type": "string",
+                    "description": "Target repository path when cleaning a single cache.",
+                },
+                "all": {
+                    "type": "boolean",
+                    "description": "Set true to delete all cached databases when action is 'clean'.",
+                    "default": False,
+                },
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 
@@ -114,8 +138,9 @@ def handle_tool_call(name: str, arguments: Dict[str, Any]) -> str:
         hits = search_repository(repo_path, query=query, top_k=top_k)
         lines = []
         for idx, h in enumerate(hits, 1):
+            sym_part = f" [{h.symbol}]" if h.symbol else ""
             lines.append(
-                f"### #{idx} `{h.file_path}` (lines {h.start_line}-{h.end_line}, score={h.hybrid_score})\n"
+                f"### #{idx} `{h.file_path}` (lines {h.start_line}-{h.end_line}{sym_part}, score={h.hybrid_score})\n"
                 f"```\n{h.content}\n```"
             )
         return "\n\n".join(lines) if lines else "No matching code chunks found."
@@ -137,6 +162,18 @@ def handle_tool_call(name: str, arguments: Dict[str, Any]) -> str:
         save_to_repo = bool(arguments.get("save_to_repo", True))
         out_path = str(Path(repo_path).resolve() / "PROJECT_MAP.md") if save_to_repo else None
         return generate_project_map(repo_path=repo_path, output_path=out_path)
+
+    if name == "local_rag_cache":
+        action = arguments["action"]
+        if action == "list":
+            return json.dumps(list_caches(), indent=2)
+        if action == "clean":
+            res = clean_caches(
+                repo_path=arguments.get("repo_path"),
+                clean_all=bool(arguments.get("all", False)),
+            )
+            return json.dumps(res, indent=2)
+        raise ValueError(f"Unknown cache action: {action}")
 
     raise ValueError(f"Unknown tool: {name}")
 
