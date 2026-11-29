@@ -1,0 +1,18 @@
+FROM C:\AI\LLM's\blobs\sha256-00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4
+
+TEMPLATE """{{- if .System }}<|im_start|>system
+{{ .System }}<|im_end|>
+{{ end }}{{- range .Messages }}{{- if ne .Role "system" }}<|im_start|>{{ .Role }}
+{{ .Content }}<|im_end|>
+{{ end }}{{- end }}<|im_start|>assistant
+<think>
+
+</think>
+
+"""
+
+PARAMETER stop "<|im_end|>"
+PARAMETER stop "<|endoftext|>"
+PARAMETER num_ctx 3072
+PARAMETER temperature 0.2
+PARAMETER top_p 0.9

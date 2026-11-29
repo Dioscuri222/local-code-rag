@@ -1,0 +1,220 @@
+import json
+import sys
+import traceback
+from pathlib import Path
+from typing import Any, Dict
+
+from indexer import index_repository, search_repository
+from summarizer import generate_project_map, summarize_search_hits
+
+SERVER_INFO = {
+    "name": "local-rag",
+    "version": "1.0.0",
+}
+
+TOOLS = [
+    {
+        "name": "local_rag_index",
+        "description": "Scan and index a local repository using Jina Code Embeddings (incremental SQLite vector cache).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_path": {
+                    "type": "string",
+                    "description": "Absolute path to the repository to index.",
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "Force full re-indexing ignoring cached file hashes.",
+                    "default": False,
+                },
+            },
+            "required": ["repo_path"],
+        },
+    },
+    {
+        "name": "local_rag_search",
+        "description": "Stage 1: Semantic + hybrid code search over a local repository using jina-embeddings-v2-base-code.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_path": {
+                    "type": "string",
+                    "description": "Absolute path to the repository.",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Natural language or code identifier query.",
+                },
+                "top_k": {
+                    "type": "integer",
+                    "description": "Number of top code snippets to return (default: 5).",
+                    "default": 5,
+                },
+            },
+            "required": ["repo_path", "query"],
+        },
+    },
+    {
+        "name": "local_rag_ask",
+        "description": "Stage 1 (Jina search) + Stage 2 (Qwen3.5-4B on Ollama): Retrieve relevant code chunks and answer a question locally.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_path": {
+                    "type": "string",
+                    "description": "Absolute path to the repository.",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Question about the repository codebase.",
+                },
+                "top_k": {
+                    "type": "integer",
+                    "description": "Number of code chunks to retrieve (default: 5).",
+                    "default": 5,
+                },
+            },
+            "required": ["repo_path", "query"],
+        },
+    },
+    {
+        "name": "local_rag_map",
+        "description": "Generate a compact PROJECT_MAP.md summarizing repository structure, entry points, and architecture using Qwen3.5-4B on Ollama.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_path": {
+                    "type": "string",
+                    "description": "Absolute path to the repository.",
+                },
+                "save_to_repo": {
+                    "type": "boolean",
+                    "description": "Whether to write PROJECT_MAP.md into the repository root.",
+                    "default": True,
+                },
+            },
+            "required": ["repo_path"],
+        },
+    },
+]
+
+
+def handle_tool_call(name: str, arguments: Dict[str, Any]) -> str:
+    if name == "local_rag_index":
+        repo_path = arguments["repo_path"]
+        force = bool(arguments.get("force", False))
+        stats = index_repository(repo_path, force_reindex=force)
+        return json.dumps(stats.__dict__, indent=2)
+
+    if name == "local_rag_search":
+        repo_path = arguments["repo_path"]
+        query = arguments["query"]
+        top_k = int(arguments.get("top_k", 5))
+        hits = search_repository(repo_path, query=query, top_k=top_k)
+        lines = []
+        for idx, h in enumerate(hits, 1):
+            lines.append(
+                f"### #{idx} `{h.file_path}` (lines {h.start_line}-{h.end_line}, score={h.hybrid_score})\n"
+                f"```\n{h.content}\n```"
+            )
+        return "\n\n".join(lines) if lines else "No matching code chunks found."
+
+    if name == "local_rag_ask":
+        repo_path = arguments["repo_path"]
+        query = arguments["query"]
+        top_k = int(arguments.get("top_k", 5))
+        hits = search_repository(repo_path, query=query, top_k=top_k)
+        summary = summarize_search_hits(query=query, hits=hits)
+        refs = "\n".join(
+            f"- `{h.file_path}:{h.start_line}-{h.end_line}` (score={h.hybrid_score})"
+            for h in hits
+        )
+        return f"### Local RAG Summary\n\n{summary}\n\n### Retrieved References\n{refs}"
+
+    if name == "local_rag_map":
+        repo_path = arguments["repo_path"]
+        save_to_repo = bool(arguments.get("save_to_repo", True))
+        out_path = str(Path(repo_path).resolve() / "PROJECT_MAP.md") if save_to_repo else None
+        return generate_project_map(repo_path=repo_path, output_path=out_path)
+
+    raise ValueError(f"Unknown tool: {name}")
+
+
+def main() -> None:
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+        msg_id = req.get("id")
+        method = req.get("method")
+        params = req.get("params") or {}
+
+        if method == "initialize":
+            resp = {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": SERVER_INFO,
+                },
+            }
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+        elif method == "notifications/initialized":
+            continue
+        elif method == "tools/list":
+            resp = {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {"tools": TOOLS},
+            }
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+        elif method == "tools/call":
+            tool_name = params.get("name", "")
+            tool_args = params.get("arguments") or {}
+            try:
+                text_out = handle_tool_call(tool_name, tool_args)
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [{"type": "text", "text": text_out}],
+                        "isError": False,
+                    },
+                }
+            except Exception as err:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": f"Error executing {tool_name}: {err}\n{traceback.format_exc()}",
+                            }
+                        ],
+                        "isError": True,
+                    },
+                }
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+        elif msg_id is not None:
+            resp = {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            }
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()
