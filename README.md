@@ -1,6 +1,6 @@
-# Local RAG — Hybrid Codebase Explorer
+# Local RAG - Hybrid Codebase Explorer
 
-A **100% local codebase indexing & summarization tool** tailored for **NVIDIA GeForce RTX 2050 Laptop (4GB VRAM)** that maps repositories and finds relevant code snippets without spending cloud AI tokens.
+A **100% local codebase indexing & summarization tool** tailored, that maps repositories and finds relevant code snippets without spending cloud AI tokens.
 
 ---
 
