@@ -3,17 +3,19 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import requests
 
-from scanner import CodeChunk, RepoScanResult, scan_repository
+from scanner import CodeChunk, RepoScanResult, scan_repository, scan_specific_files
 
+SCHEMA_VERSION = "2"
 DEFAULT_JINA_HF_MODEL = "jinaai/jina-embeddings-v2-base-code"
 DEFAULT_JINA_OLLAMA_MODEL = "unclemusclez/jina-embeddings-v2-base-code"
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
@@ -35,6 +37,8 @@ class SearchHit:
     content: str
     semantic_score: float
     hybrid_score: float
+    symbol: str = ""
+    bm25_rank: Optional[int] = None
 
 
 @dataclass
@@ -49,6 +53,7 @@ class IndexStats:
     new_chunks_embedded: int
     backend_used: str
     elapsed_seconds: float
+    sync_mode: str = "full-sha256"
 
 
 def _resolve_writable_cache_dir() -> Path:
@@ -82,7 +87,7 @@ class JinaCodeEmbedder:
     """
     Hybrid Jina Code Embedder supporting:
     1. PyTorch + Transformers (`jinaai/jina-embeddings-v2-base-code`) on CUDA FP16 / CPU
-    2. Ollama `/api/embed` (`jina/jina-embeddings-v2-base-code`)
+    2. Ollama `/api/embed` (`unclemusclez/jina-embeddings-v2-base-code`)
     Automatically releases VRAM after encoding so Stage 2 LLM has maximum headroom on 4GB GPUs.
     """
 
@@ -119,7 +124,6 @@ class JinaCodeEmbedder:
         import transformers.pytorch_utils as _pt_utils
         from transformers import AutoModel, AutoTokenizer
 
-        # Compatibility shim for transformers >= 5.0 with Jina v2 remote code (modeling_bert.py)
         if not hasattr(_pt_utils, "find_pruneable_heads_and_indices"):
             def _find_pruneable_heads_and_indices(heads, n_heads, head_size, already_pruned_heads):
                 mask = torch.ones(n_heads, head_size)
@@ -215,8 +219,6 @@ class JinaCodeEmbedder:
             self._init_torch()
             return
 
-        # "auto": Prefer Ollama if jina model is already in Ollama (zero PyTorch memory overhead),
-        # otherwise try PyTorch HF model, and fall back to Ollama or offline lexical hash if offline.
         if self._is_ollama_model_available():
             self.active_backend = f"ollama ({self.ollama_model})"
             return
@@ -338,6 +340,7 @@ def init_db(conn: sqlite3.Connection) -> None:
             abs_path TEXT NOT NULL,
             start_line INTEGER NOT NULL,
             end_line INTEGER NOT NULL,
+            symbol TEXT NOT NULL DEFAULT '',
             content TEXT NOT NULL,
             file_hash TEXT NOT NULL,
             embedding BLOB NOT NULL
@@ -345,11 +348,176 @@ def init_db(conn: sqlite3.Connection) -> None:
         """
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file_path);")
+    conn.execute(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+            chunk_id UNINDEXED,
+            file_path,
+            symbol,
+            content,
+            tokenize="unicode61 tokenchars '_.'"
+        );
+        """
+    )
     conn.commit()
 
 
+def _needs_schema_migration(conn: sqlite3.Connection) -> bool:
+    try:
+        meta_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta';"
+        ).fetchone()
+        if not meta_exists:
+            return True
+        row = conn.execute("SELECT value FROM meta WHERE key='schema_version';").fetchone()
+        if not row or row[0] != SCHEMA_VERSION:
+            return True
+        fts_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks_fts';"
+        ).fetchone()
+        if not fts_exists:
+            return True
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(chunks);").fetchall()}
+        if "symbol" not in cols:
+            return True
+        return False
+    except sqlite3.Error:
+        return True
+
+
+def _reset_schema_for_migration(conn: sqlite3.Connection) -> None:
+    conn.execute("DROP TABLE IF EXISTS chunks_fts;")
+    conn.execute("DROP TABLE IF EXISTS chunks;")
+    conn.execute("DROP TABLE IF EXISTS files;")
+    conn.commit()
+    init_db(conn)
+
+
 def format_chunk_for_embedding(chunk: CodeChunk) -> str:
+    if chunk.symbol:
+        return (
+            f"File: {chunk.file_path} | Symbol: {chunk.symbol} "
+            f"(lines {chunk.start_line}-{chunk.end_line})\n{chunk.content}"
+        )
     return f"File: {chunk.file_path} (lines {chunk.start_line}-{chunk.end_line})\n{chunk.content}"
+
+
+def _get_git_head(repo_root: Path) -> Optional[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _try_git_changed_paths(
+    repo_root: Path, last_git_head: Optional[str]
+) -> Optional[Tuple[List[str], List[str], str]]:
+    """
+    Returns (existing_changed_rel_paths, deleted_rel_paths, current_head) if git fast-path
+    can be used safely, otherwise None (triggering full SHA-256 scan).
+    """
+    if not last_git_head:
+        return None
+    current_head = _get_git_head(repo_root)
+    if not current_head:
+        return None
+
+    changed: Set[str] = set()
+    try:
+        status_proc = subprocess.run(
+            ["git", "-C", str(repo_root), "status", "--porcelain", "-uall"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if status_proc.returncode != 0:
+            return None
+        for line in status_proc.stdout.splitlines():
+            if len(line) < 4:
+                continue
+            path_part = line[3:].strip()
+            if " -> " in path_part:
+                old_p, new_p = path_part.split(" -> ", 1)
+                changed.add(old_p.strip().strip('"'))
+                changed.add(new_p.strip().strip('"'))
+            else:
+                changed.add(path_part.strip('"'))
+
+        if current_head != last_git_head:
+            diff_proc = subprocess.run(
+                ["git", "-C", str(repo_root), "diff", "--name-only", last_git_head, current_head],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if diff_proc.returncode != 0:
+                return None
+            for line in diff_proc.stdout.splitlines():
+                p = line.strip().strip('"')
+                if p:
+                    changed.add(p)
+    except Exception:
+        return None
+
+    # Normalize POSIX slashes and check for .gitignore changes
+    normalized = {p.replace("\\", "/") for p in changed if p}
+    if ".gitignore" in normalized:
+        return None
+
+    existing_changed: List[str] = []
+    deleted: List[str] = []
+    for rel in sorted(normalized):
+        if (repo_root / rel).is_file():
+            existing_changed.append(rel)
+        else:
+            deleted.append(rel)
+
+    return existing_changed, deleted, current_head
+
+
+def _delete_paths_from_db(conn: sqlite3.Connection, paths: List[str]) -> None:
+    if not paths:
+        return
+    conn.executemany("DELETE FROM chunks_fts WHERE file_path = ?;", [(p,) for p in paths])
+    conn.executemany("DELETE FROM chunks WHERE file_path = ?;", [(p,) for p in paths])
+    conn.executemany("DELETE FROM files WHERE file_path = ?;", [(p,) for p in paths])
+
+
+def _insert_chunks_and_fts(
+    conn: sqlite3.Connection,
+    chunks: List[CodeChunk],
+    vectors: np.ndarray,
+) -> None:
+    for idx, c in enumerate(chunks):
+        cur = conn.execute(
+            """
+            INSERT INTO chunks
+            (file_path, abs_path, start_line, end_line, symbol, content, file_hash, embedding)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                c.file_path,
+                c.abs_path,
+                c.start_line,
+                c.end_line,
+                c.symbol,
+                c.content,
+                c.file_hash,
+                vectors[idx].tobytes(),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO chunks_fts (chunk_id, file_path, symbol, content) VALUES (?, ?, ?, ?);",
+            (cur.lastrowid, c.file_path, c.symbol, c.content),
+        )
 
 
 def index_repository(
@@ -360,54 +528,88 @@ def index_repository(
     batch_size: int = 16,
 ) -> IndexStats:
     t0 = time.perf_counter()
-    scan_result: RepoScanResult = scan_repository(repo_path)
-    db_path = get_repo_db_path(scan_result.repo_root, custom_db_path)
+    root = Path(repo_path).resolve()
+    if not root.exists():
+        raise FileNotFoundError(f"Repository path not found: {root}")
 
+    db_path = get_repo_db_path(str(root), custom_db_path)
     conn = sqlite3.connect(str(db_path), timeout=30.0)
+    embedder = JinaCodeEmbedder(backend=backend)
+    sync_mode = "full-sha256"
+
     try:
-        init_db(conn)
+        needs_mig = _needs_schema_migration(conn)
+        if needs_mig:
+            _reset_schema_for_migration(conn)
+            force_reindex = True
+        else:
+            init_db(conn)
+
+        last_git_head_row = conn.execute(
+            "SELECT value FROM meta WHERE key='last_git_head';"
+        ).fetchone()
+        last_git_head = last_git_head_row[0] if last_git_head_row else None
 
         if force_reindex:
-            conn.execute("DELETE FROM files;")
+            conn.execute("DELETE FROM chunks_fts;")
             conn.execute("DELETE FROM chunks;")
+            conn.execute("DELETE FROM files;")
             conn.commit()
 
         existing_hashes: Dict[str, str] = dict(
             conn.execute("SELECT file_path, file_hash FROM files;").fetchall()
         )
 
-        current_paths = {f.rel_path for f in scan_result.files}
-        removed_paths = set(existing_hashes.keys()) - current_paths
+        git_fast = None if (force_reindex or not existing_hashes) else _try_git_changed_paths(root, last_git_head)
 
-        if removed_paths:
-            conn.executemany(
-                "DELETE FROM files WHERE file_path = ?;",
-                [(p,) for p in removed_paths],
+        if git_fast is not None:
+            sync_mode = "git-fast"
+            existing_changed_rels, deleted_rels, current_head = git_fast
+            removed_paths = set(deleted_rels) & set(existing_hashes.keys())
+            if removed_paths:
+                _delete_paths_from_db(conn, list(removed_paths))
+                conn.commit()
+
+            scan_result: RepoScanResult = (
+                scan_specific_files(str(root), existing_changed_rels)
+                if existing_changed_rels
+                else RepoScanResult(repo_root=str(root))
             )
-            conn.executemany(
-                "DELETE FROM chunks WHERE file_path = ?;",
-                [(p,) for p in removed_paths],
-            )
-            conn.commit()
+            changed_files = [
+                f
+                for f in scan_result.files
+                if existing_hashes.get(f.rel_path) != f.file_hash
+            ]
+            changed_paths = {f.rel_path for f in changed_files}
+            chunks_to_embed = [c for c in scan_result.chunks if c.file_path in changed_paths]
+        else:
+            scan_result = scan_repository(str(root))
+            current_paths = {f.rel_path for f in scan_result.files}
+            removed_paths = set(existing_hashes.keys()) - current_paths
+            if removed_paths:
+                _delete_paths_from_db(conn, list(removed_paths))
+                conn.commit()
 
-        changed_files = [
-            f
-            for f in scan_result.files
-            if existing_hashes.get(f.rel_path) != f.file_hash
-        ]
-        unchanged_count = len(scan_result.files) - len(changed_files)
-        changed_paths = {f.rel_path for f in changed_files}
+            changed_files = [
+                f
+                for f in scan_result.files
+                if existing_hashes.get(f.rel_path) != f.file_hash
+            ]
+            changed_paths = {f.rel_path for f in changed_files}
+            chunks_to_embed = [c for c in scan_result.chunks if c.file_path in changed_paths]
+            current_head = _get_git_head(root)
 
-        chunks_to_embed = [c for c in scan_result.chunks if c.file_path in changed_paths]
-        embedder = JinaCodeEmbedder(backend=backend)
         backend_used = "cached (no changes)"
-
         if chunks_to_embed:
             texts = [format_chunk_for_embedding(c) for c in chunks_to_embed]
             vectors = embedder.encode(texts, batch_size=batch_size)
             backend_used = embedder.active_backend or backend
 
             if changed_paths:
+                conn.executemany(
+                    "DELETE FROM chunks_fts WHERE file_path = ?;",
+                    [(p,) for p in changed_paths],
+                )
                 conn.executemany(
                     "DELETE FROM chunks WHERE file_path = ?;",
                     [(p,) for p in changed_paths],
@@ -434,36 +636,25 @@ def index_repository(
                     for f in changed_files
                 ],
             )
-
-            chunk_rows = [
-                (
-                    c.file_path,
-                    c.abs_path,
-                    c.start_line,
-                    c.end_line,
-                    c.content,
-                    c.file_hash,
-                    vectors[idx].tobytes(),
-                )
-                for idx, c in enumerate(chunks_to_embed)
-            ]
-            conn.executemany(
-                """
-                INSERT INTO chunks
-                (file_path, abs_path, start_line, end_line, content, file_hash, embedding)
-                VALUES (?, ?, ?, ?, ?, ?, ?);
-                """,
-                chunk_rows,
-            )
+            _insert_chunks_and_fts(conn, chunks_to_embed, vectors)
 
         conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('repo_root', ?);",
-            (scan_result.repo_root,),
+            (str(root),),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?);",
+            (SCHEMA_VERSION,),
         )
         conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_indexed', ?);",
             (str(time.time()),),
         )
+        if current_head:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_git_head', ?);",
+                (current_head,),
+            )
         if backend_used != "cached (no changes)":
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('backend', ?);",
@@ -471,15 +662,17 @@ def index_repository(
             )
         conn.commit()
 
+        total_files_in_db = conn.execute("SELECT COUNT(*) FROM files;").fetchone()[0]
         total_chunks_in_db = conn.execute("SELECT COUNT(*) FROM chunks;").fetchone()[0]
     finally:
         conn.close()
-    embedder.unload()
+        embedder.unload()
 
+    unchanged_count = max(0, total_files_in_db - len(changed_files))
     return IndexStats(
-        repo_root=scan_result.repo_root,
+        repo_root=str(root),
         db_path=str(db_path),
-        total_files=len(scan_result.files),
+        total_files=total_files_in_db,
         indexed_files=len(changed_files),
         skipped_unchanged_files=unchanged_count,
         removed_files=len(removed_paths),
@@ -487,6 +680,7 @@ def index_repository(
         new_chunks_embedded=len(chunks_to_embed),
         backend_used=backend_used,
         elapsed_seconds=round(time.perf_counter() - t0, 2),
+        sync_mode=sync_mode,
     )
 
 
@@ -494,7 +688,7 @@ def compute_lexical_bonus(query: str, file_path: str, content: str) -> float:
     tokens = [
         t.lower()
         for t in re.findall(r"[a-zA-Z0-9_]{3,}", query)
-        if t.lower() not in {"where", "what", "how", "the", "and", "for", "with", "from", "this", "that", "file", "code", "Handled", "handled", "does", "used"}
+        if t.lower() not in {"where", "what", "how", "the", "and", "for", "with", "from", "this", "that", "file", "code", "handled", "does", "used"}
     ]
     if not tokens:
         return 0.0
@@ -507,6 +701,21 @@ def compute_lexical_bonus(query: str, file_path: str, content: str) -> float:
     path_ratio = matched_path / len(tokens)
     content_ratio = matched_content / len(tokens)
     return min(0.15, (path_ratio * 0.08) + (content_ratio * 0.07))
+
+
+def _build_fts5_query(query: str) -> str:
+    tokens = re.findall(r"[a-zA-Z0-9_.]{2,}", query)
+    seen: Set[str] = set()
+    clean_tokens: List[str] = []
+    for tok in tokens:
+        low = tok.lower()
+        if low in {"where", "what", "how", "the", "and", "or", "not", "for", "with", "from", "this", "that"}:
+            continue
+        if low not in seen:
+            seen.add(low)
+            safe_tok = tok.replace('"', '""')
+            clean_tokens.append(f'"{safe_tok}"')
+    return " OR ".join(clean_tokens[:12])
 
 
 def search_repository(
@@ -522,22 +731,51 @@ def search_repository(
     if not db_path.exists() and auto_index:
         index_repository(repo_path, backend=backend, custom_db_path=custom_db_path)
 
-    conn = sqlite3.connect(str(db_path))
-    rows = conn.execute(
-        "SELECT file_path, abs_path, start_line, end_line, content, embedding FROM chunks;"
-    ).fetchall()
-    conn.close()
-
-    if not rows:
-        if auto_index:
-            index_repository(repo_path, backend=backend, custom_db_path=custom_db_path)
-            conn = sqlite3.connect(str(db_path))
-            rows = conn.execute(
-                "SELECT file_path, abs_path, start_line, end_line, content, embedding FROM chunks;"
-            ).fetchall()
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    try:
+        if _needs_schema_migration(conn):
             conn.close()
+            if auto_index:
+                index_repository(
+                    repo_path, backend=backend, force_reindex=True, custom_db_path=custom_db_path
+                )
+            conn = sqlite3.connect(str(db_path), timeout=30.0)
+
+        rows = conn.execute(
+            "SELECT id, file_path, abs_path, start_line, end_line, symbol, content, embedding FROM chunks;"
+        ).fetchall()
+
+        if not rows and auto_index:
+            conn.close()
+            index_repository(repo_path, backend=backend, custom_db_path=custom_db_path)
+            conn = sqlite3.connect(str(db_path), timeout=30.0)
+            rows = conn.execute(
+                "SELECT id, file_path, abs_path, start_line, end_line, symbol, content, embedding FROM chunks;"
+            ).fetchall()
+
         if not rows:
             return []
+
+        bm25_ranks: Dict[int, int] = {}
+        fts_query = _build_fts5_query(query)
+        if fts_query:
+            try:
+                fts_rows = conn.execute(
+                    """
+                    SELECT chunk_id, bm25(chunks_fts, 2.0, 1.5, 1.0) AS score
+                    FROM chunks_fts
+                    WHERE chunks_fts MATCH ?
+                    ORDER BY score ASC
+                    LIMIT 100;
+                    """,
+                    (fts_query,),
+                ).fetchall()
+                for rank_idx, (cid, _) in enumerate(fts_rows, 1):
+                    bm25_ranks[int(cid)] = rank_idx
+            except sqlite3.OperationalError:
+                bm25_ranks = {}
+    finally:
+        conn.close()
 
     embedder = JinaCodeEmbedder(backend=backend)
     q_vec = embedder.encode([query])[0]
@@ -547,7 +785,7 @@ def search_repository(
     valid_rows = []
     vec_list = []
     for row in rows:
-        arr = np.frombuffer(row[5], dtype=np.float32)
+        arr = np.frombuffer(row[7], dtype=np.float32)
         if arr.shape[0] == dim:
             valid_rows.append(row)
             vec_list.append(arr)
@@ -558,11 +796,31 @@ def search_repository(
     matrix = np.vstack(vec_list)
     semantic_scores = matrix @ q_vec
 
+    # Compute 1-based vector rank per chunk_id
+    order = np.argsort(-semantic_scores)
+    vec_ranks: Dict[int, int] = {}
+    for rank_idx, row_idx in enumerate(order, 1):
+        vec_ranks[int(valid_rows[int(row_idx)][0])] = rank_idx
+
+    rrf_k = 60.0
+    max_rrf = (0.65 / (rrf_k + 1.0)) + (0.35 / (rrf_k + 1.0))
+
     scored_candidates: List[SearchHit] = []
     for idx, row in enumerate(valid_rows):
-        file_path, abs_path, start_line, end_line, content, _ = row
+        chunk_id, file_path, abs_path, start_line, end_line, symbol, content, _ = row
+        cid = int(chunk_id)
         sem_score = float(semantic_scores[idx])
-        lex_bonus = compute_lexical_bonus(query, file_path, content)
+        v_rank = vec_ranks[cid]
+        b_rank = bm25_ranks.get(cid)
+
+        rrf = 0.65 / (rrf_k + v_rank)
+        if b_rank is not None:
+            rrf += 0.35 / (rrf_k + b_rank)
+        norm_rrf = rrf / max_rrf
+
+        lex_bonus = min(0.10, compute_lexical_bonus(query, file_path, content))
+        hybrid_score = round((0.65 * sem_score) + (0.25 * norm_rrf) + lex_bonus, 4)
+
         scored_candidates.append(
             SearchHit(
                 file_path=file_path,
@@ -571,13 +829,14 @@ def search_repository(
                 end_line=end_line,
                 content=content,
                 semantic_score=round(sem_score, 4),
-                hybrid_score=round(sem_score + lex_bonus, 4),
+                hybrid_score=hybrid_score,
+                symbol=symbol or "",
+                bm25_rank=b_rank,
             )
         )
 
     scored_candidates.sort(key=lambda h: h.hybrid_score, reverse=True)
 
-    # Diversify results so one huge file doesn't monopolize all top-k slots
     selected: List[SearchHit] = []
     per_file_counts: Dict[str, int] = {}
     overflow: List[SearchHit] = []
@@ -599,3 +858,88 @@ def search_repository(
                 break
 
     return selected
+
+
+def _format_bytes(size_bytes: int) -> str:
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f} KB"
+    return f"{size_bytes / (1024 * 1024):.2f} MB"
+
+
+def list_caches() -> List[Dict[str, Any]]:
+    cache_dir = _resolve_writable_cache_dir()
+    items: List[Dict[str, Any]] = []
+    for db_file in sorted(cache_dir.glob("*.db")):
+        size_bytes = db_file.stat().st_size
+        for sidecar in (db_file.with_name(db_file.name + "-wal"), db_file.with_name(db_file.name + "-shm")):
+            if sidecar.exists():
+                size_bytes += sidecar.stat().st_size
+
+        meta: Dict[str, str] = {}
+        file_count = 0
+        chunk_count = 0
+        conn = sqlite3.connect(str(db_file), timeout=10.0)
+        try:
+            meta = dict(conn.execute("SELECT key, value FROM meta;").fetchall())
+            file_count = conn.execute("SELECT COUNT(*) FROM files;").fetchone()[0]
+            chunk_count = conn.execute("SELECT COUNT(*) FROM chunks;").fetchone()[0]
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+
+        items.append(
+            {
+                "db_name": db_file.name,
+                "db_path": str(db_file),
+                "repo_root": meta.get("repo_root", "(unknown)"),
+                "file_count": file_count,
+                "chunk_count": chunk_count,
+                "size_bytes": size_bytes,
+                "size_human": _format_bytes(size_bytes),
+                "schema_version": meta.get("schema_version", "1"),
+                "backend": meta.get("backend", "(unknown)"),
+                "last_indexed": meta.get("last_indexed", ""),
+            }
+        )
+    return items
+
+
+def clean_caches(
+    repo_path: Optional[str] = None,
+    clean_all: bool = False,
+) -> Dict[str, Any]:
+    cache_dir = _resolve_writable_cache_dir()
+    targets: List[Path] = []
+
+    if clean_all:
+        targets = sorted(cache_dir.glob("*.db"))
+    elif repo_path:
+        target = get_repo_db_path(repo_path)
+        if target.exists():
+            targets = [target]
+    else:
+        raise ValueError("Provide either repo_path or clean_all=True.")
+
+    deleted_files: List[str] = []
+    freed_bytes = 0
+    for db_file in targets:
+        for candidate in (
+            db_file,
+            db_file.with_name(db_file.name + "-wal"),
+            db_file.with_name(db_file.name + "-shm"),
+        ):
+            if candidate.exists():
+                sz = candidate.stat().st_size
+                candidate.unlink()
+                deleted_files.append(str(candidate))
+                freed_bytes += sz
+
+    return {
+        "deleted_files": deleted_files,
+        "deleted_count": len(targets),
+        "freed_bytes": freed_bytes,
+        "freed_human": _format_bytes(freed_bytes),
+    }
