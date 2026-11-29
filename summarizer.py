@@ -107,12 +107,15 @@ def summarize_search_hits(
         "Provide a clear, structured summary answering the query with file and line references."
     )
 
-    return call_ollama_chat(
-        system_prompt=system_prompt,
-        user_prompt=user_prompt,
-        model=model,
-        ollama_url=ollama_url,
-    )
+    try:
+        return call_ollama_chat(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            model=model,
+            ollama_url=ollama_url,
+        )
+    except Exception:
+        return f"*(Ollama daemon is offline — showing top {len(hits)} retrieved code chunks directly)*\n\n{joined_context}"
 
 
 def build_compact_tree(scan: RepoScanResult, max_files: int = 80) -> str:
@@ -171,13 +174,19 @@ def generate_project_map(
         "Generate a concise architectural summary for PROJECT_MAP.md."
     )
 
-    llm_summary = call_ollama_chat(
-        system_prompt=system_prompt,
-        user_prompt=user_prompt,
-        model=model,
-        ollama_url=ollama_url,
-        max_tokens=1000,
-    )
+    try:
+        llm_summary = call_ollama_chat(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            model=model,
+            ollama_url=ollama_url,
+            max_tokens=1000,
+        )
+    except Exception:
+        llm_summary = (
+            "*(Ollama daemon is offline — showing deterministic entry-point previews)*\n\n"
+            + previews_block
+        )
 
     final_md = (
         f"# Project Map: {repo_name}\n\n"

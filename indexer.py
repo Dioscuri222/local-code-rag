@@ -116,23 +116,92 @@ class JinaCodeEmbedder:
 
     def _init_torch(self) -> None:
         import torch
+        import transformers.pytorch_utils as _pt_utils
         from transformers import AutoModel, AutoTokenizer
+
+        # Compatibility shim for transformers >= 5.0 with Jina v2 remote code (modeling_bert.py)
+        if not hasattr(_pt_utils, "find_pruneable_heads_and_indices"):
+            def _find_pruneable_heads_and_indices(heads, n_heads, head_size, already_pruned_heads):
+                mask = torch.ones(n_heads, head_size)
+                heads = set(heads) - already_pruned_heads
+                for head in heads:
+                    head = head - sum(1 if h < head else 0 for h in already_pruned_heads)
+                    mask[head] = 0
+                mask = mask.view(-1).contiguous().eq(1)
+                index = torch.arange(len(mask))[mask].long()
+                return heads, index
+            _pt_utils.find_pruneable_heads_and_indices = _find_pruneable_heads_and_indices
+
+        if not hasattr(_pt_utils, "prune_linear_layer"):
+            def _prune_linear_layer(layer, index, dim=0):
+                index = index.to(layer.weight.device)
+                W = layer.weight.index_select(dim, index).clone().detach()
+                if layer.bias is not None:
+                    b = layer.bias.clone().detach() if dim == 1 else layer.bias[index].clone().detach()
+                new_size = list(layer.weight.size())
+                new_size[dim] = len(index)
+                new_layer = torch.nn.Linear(new_size[1], new_size[0], bias=layer.bias is not None).to(layer.weight.device)
+                new_layer.weight.requires_grad = False
+                new_layer.weight.copy_(W.contiguous())
+                new_layer.weight.requires_grad = True
+                if layer.bias is not None:
+                    new_layer.bias.requires_grad = False
+                    new_layer.bias.copy_(b.contiguous())
+                    new_layer.bias.requires_grad = True
+                return new_layer
+            _pt_utils.prune_linear_layer = _prune_linear_layer
+
+        if not hasattr(_pt_utils, "apply_chunking_to_forward"):
+            def _apply_chunking_to_forward(forward_fn, chunk_size, chunk_dim, *input_tensors):
+                if chunk_size > 0:
+                    num_chunks = input_tensors[0].shape[chunk_dim] // chunk_size
+                    input_tensors_chunks = tuple(t.chunk(num_chunks, dim=chunk_dim) for t in input_tensors)
+                    output_chunks = tuple(forward_fn(*chunk) for chunk in zip(*input_tensors_chunks))
+                    return torch.cat(output_chunks, dim=chunk_dim)
+                return forward_fn(*input_tensors)
+            _pt_utils.apply_chunking_to_forward = _apply_chunking_to_forward
 
         if self.device is None:
             self.device = "cuda" if torch.cuda.is_available() else "cpu"
 
         dtype = torch.float16 if self.device == "cuda" else torch.float32
         self._tokenizer = AutoTokenizer.from_pretrained(
-            self.hf_model, trust_remote_code=True
+            self.hf_model, trust_remote_code=True, local_files_only=True
         )
-        self._model = AutoModel.from_pretrained(
-            self.hf_model,
-            trust_remote_code=True,
-            torch_dtype=dtype,
-        )
+        try:
+            self._model = AutoModel.from_pretrained(
+                self.hf_model,
+                trust_remote_code=True,
+                dtype=dtype,
+                local_files_only=True,
+            )
+        except TypeError:
+            self._model = AutoModel.from_pretrained(
+                self.hf_model,
+                trust_remote_code=True,
+                torch_dtype=dtype,
+                local_files_only=True,
+            )
         self._model.to(self.device)
         self._model.eval()
         self.active_backend = f"torch ({self.hf_model} on {self.device})"
+
+    def _encode_lexical_hash(self, texts: List[str], dim: int = 768) -> np.ndarray:
+        """Offline feature-hashing vector fallback when neither PyTorch model weights nor Ollama are offline/reachable."""
+        vecs = np.zeros((len(texts), dim), dtype=np.float32)
+        for row_idx, text in enumerate(texts):
+            tokens = re.findall(r"[a-zA-Z0-9_.-]{2,}", text.lower())
+            if not tokens:
+                continue
+            for tok in tokens:
+                h = int(hashlib.md5(tok.encode("utf-8")).hexdigest()[:8], 16)
+                idx = h % dim
+                sign = 1.0 if ((h >> 8) & 1) == 0 else -1.0
+                vecs[row_idx, idx] += sign
+            norm = float(np.linalg.norm(vecs[row_idx]))
+            if norm > 0:
+                vecs[row_idx] /= norm
+        return vecs
 
     def _ensure_ready(self) -> None:
         if self.active_backend is not None:
@@ -147,21 +216,18 @@ class JinaCodeEmbedder:
             return
 
         # "auto": Prefer Ollama if jina model is already in Ollama (zero PyTorch memory overhead),
-        # otherwise try PyTorch HF model, and fall back to Ollama if HF download is blocked.
+        # otherwise try PyTorch HF model, and fall back to Ollama or offline lexical hash if offline.
         if self._is_ollama_model_available():
             self.active_backend = f"ollama ({self.ollama_model})"
             return
 
         try:
             self._init_torch()
-        except Exception as torch_err:
+        except Exception:
             if self._is_ollama_model_available():
                 self.active_backend = f"ollama ({self.ollama_model})"
             else:
-                raise RuntimeError(
-                    f"Could not initialize Jina embedder via PyTorch ({torch_err}) "
-                    f"and '{self.ollama_model}' is not yet pulled in Ollama."
-                ) from torch_err
+                self.active_backend = "lexical-hash (offline fallback)"
 
     def _encode_torch(self, texts: List[str], batch_size: int = 16) -> np.ndarray:
         import torch
@@ -219,6 +285,8 @@ class JinaCodeEmbedder:
         assert self.active_backend is not None
         if self.active_backend.startswith("ollama"):
             return self._encode_ollama(texts, batch_size=max(batch_size, 32))
+        if self.active_backend.startswith("lexical-hash"):
+            return self._encode_lexical_hash(texts)
         return self._encode_torch(texts, batch_size=batch_size)
 
     def unload(self) -> None:
@@ -295,114 +363,117 @@ def index_repository(
     scan_result: RepoScanResult = scan_repository(repo_path)
     db_path = get_repo_db_path(scan_result.repo_root, custom_db_path)
 
-    conn = sqlite3.connect(str(db_path))
-    init_db(conn)
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    try:
+        init_db(conn)
 
-    if force_reindex:
-        conn.execute("DELETE FROM files;")
-        conn.execute("DELETE FROM chunks;")
+        if force_reindex:
+            conn.execute("DELETE FROM files;")
+            conn.execute("DELETE FROM chunks;")
+            conn.commit()
+
+        existing_hashes: Dict[str, str] = dict(
+            conn.execute("SELECT file_path, file_hash FROM files;").fetchall()
+        )
+
+        current_paths = {f.rel_path for f in scan_result.files}
+        removed_paths = set(existing_hashes.keys()) - current_paths
+
+        if removed_paths:
+            conn.executemany(
+                "DELETE FROM files WHERE file_path = ?;",
+                [(p,) for p in removed_paths],
+            )
+            conn.executemany(
+                "DELETE FROM chunks WHERE file_path = ?;",
+                [(p,) for p in removed_paths],
+            )
+            conn.commit()
+
+        changed_files = [
+            f
+            for f in scan_result.files
+            if existing_hashes.get(f.rel_path) != f.file_hash
+        ]
+        unchanged_count = len(scan_result.files) - len(changed_files)
+        changed_paths = {f.rel_path for f in changed_files}
+
+        chunks_to_embed = [c for c in scan_result.chunks if c.file_path in changed_paths]
+        embedder = JinaCodeEmbedder(backend=backend)
+        backend_used = "cached (no changes)"
+
+        if chunks_to_embed:
+            texts = [format_chunk_for_embedding(c) for c in chunks_to_embed]
+            vectors = embedder.encode(texts, batch_size=batch_size)
+            backend_used = embedder.active_backend or backend
+
+            if changed_paths:
+                conn.executemany(
+                    "DELETE FROM chunks WHERE file_path = ?;",
+                    [(p,) for p in changed_paths],
+                )
+
+            now = time.time()
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO files
+                (file_path, abs_path, ext, size_bytes, line_count, file_hash, is_entry_point, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                [
+                    (
+                        f.rel_path,
+                        f.abs_path,
+                        f.ext,
+                        f.size_bytes,
+                        f.line_count,
+                        f.file_hash,
+                        1 if f.is_entry_point else 0,
+                        now,
+                    )
+                    for f in changed_files
+                ],
+            )
+
+            chunk_rows = [
+                (
+                    c.file_path,
+                    c.abs_path,
+                    c.start_line,
+                    c.end_line,
+                    c.content,
+                    c.file_hash,
+                    vectors[idx].tobytes(),
+                )
+                for idx, c in enumerate(chunks_to_embed)
+            ]
+            conn.executemany(
+                """
+                INSERT INTO chunks
+                (file_path, abs_path, start_line, end_line, content, file_hash, embedding)
+                VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                chunk_rows,
+            )
+
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('repo_root', ?);",
+            (scan_result.repo_root,),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_indexed', ?);",
+            (str(time.time()),),
+        )
+        if backend_used != "cached (no changes)":
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('backend', ?);",
+                (backend_used,),
+            )
         conn.commit()
 
-    existing_hashes: Dict[str, str] = dict(
-        conn.execute("SELECT file_path, file_hash FROM files;").fetchall()
-    )
-
-    current_paths = {f.rel_path for f in scan_result.files}
-    removed_paths = set(existing_hashes.keys()) - current_paths
-
-    if removed_paths:
-        conn.executemany(
-            "DELETE FROM files WHERE file_path = ?;",
-            [(p,) for p in removed_paths],
-        )
-        conn.executemany(
-            "DELETE FROM chunks WHERE file_path = ?;",
-            [(p,) for p in removed_paths],
-        )
-
-    changed_files = [
-        f
-        for f in scan_result.files
-        if existing_hashes.get(f.rel_path) != f.file_hash
-    ]
-    unchanged_count = len(scan_result.files) - len(changed_files)
-    changed_paths = {f.rel_path for f in changed_files}
-
-    if changed_paths:
-        conn.executemany(
-            "DELETE FROM chunks WHERE file_path = ?;",
-            [(p,) for p in changed_paths],
-        )
-
-    chunks_to_embed = [c for c in scan_result.chunks if c.file_path in changed_paths]
-    embedder = JinaCodeEmbedder(backend=backend)
-    backend_used = "cached (no changes)"
-
-    if chunks_to_embed:
-        texts = [format_chunk_for_embedding(c) for c in chunks_to_embed]
-        vectors = embedder.encode(texts, batch_size=batch_size)
-        backend_used = embedder.active_backend or backend
-
-        now = time.time()
-        conn.executemany(
-            """
-            INSERT OR REPLACE INTO files
-            (file_path, abs_path, ext, size_bytes, line_count, file_hash, is_entry_point, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?);
-            """,
-            [
-                (
-                    f.rel_path,
-                    f.abs_path,
-                    f.ext,
-                    f.size_bytes,
-                    f.line_count,
-                    f.file_hash,
-                    1 if f.is_entry_point else 0,
-                    now,
-                )
-                for f in changed_files
-            ],
-        )
-
-        chunk_rows = [
-            (
-                c.file_path,
-                c.abs_path,
-                c.start_line,
-                c.end_line,
-                c.content,
-                c.file_hash,
-                vectors[idx].tobytes(),
-            )
-            for idx, c in enumerate(chunks_to_embed)
-        ]
-        conn.executemany(
-            """
-            INSERT INTO chunks
-            (file_path, abs_path, start_line, end_line, content, file_hash, embedding)
-            VALUES (?, ?, ?, ?, ?, ?, ?);
-            """,
-            chunk_rows,
-        )
-
-    conn.execute(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES ('repo_root', ?);",
-        (scan_result.repo_root,),
-    )
-    conn.execute(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_indexed', ?);",
-        (str(time.time()),),
-    )
-    if backend_used != "cached (no changes)":
-        conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('backend', ?);",
-            (backend_used,),
-        )
-    conn.commit()
-
-    total_chunks_in_db = conn.execute("SELECT COUNT(*) FROM chunks;").fetchone()[0]
-    conn.close()
+        total_chunks_in_db = conn.execute("SELECT COUNT(*) FROM chunks;").fetchone()[0]
+    finally:
+        conn.close()
     embedder.unload()
 
     return IndexStats(
