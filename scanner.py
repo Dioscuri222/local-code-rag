@@ -1,6 +1,8 @@
-import hashlib
+import ast
 import fnmatch
+import hashlib
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
@@ -40,7 +42,6 @@ DEFAULT_IGNORE_DIRS: Set[str] = {
     "htmlcov",
     "site-packages",
     ".local_rag",
-    "data",
     ".system_generated",
 }
 
@@ -147,10 +148,28 @@ CODE_EXTENSIONS: Set[str] = {
     ".yml",
     ".toml",
     ".json",
+    ".xml",
+    ".properties",
+    ".gradle",
+    ".ini",
+    ".cfg",
+    ".conf",
+    ".prisma",
+    ".tf",
+    ".tfvars",
+    ".hcl",
     ".md",
     ".mdx",
     ".txt",
     ".dockerfile",
+}
+
+ALLOWED_SPECIAL_FILENAMES: Set[str] = {
+    "dockerfile",
+    "makefile",
+    "procfile",
+    ".env.example",
+    ".env.sample",
 }
 
 ENTRY_POINT_NAMES: Set[str] = {
@@ -181,9 +200,57 @@ ENTRY_POINT_NAMES: Set[str] = {
     "go.mod",
     "Dockerfile",
     "docker-compose.yml",
+    "docker-compose.yaml",
+    "AndroidManifest.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle.kts",
+    "pom.xml",
+    "Makefile",
+    "schema.sql",
     "README.md",
     "INSTRUCTIONS.md",
 }
+
+BRACE_EXTENSIONS: Set[str] = {
+    ".js",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    ".mjs",
+    ".cjs",
+    ".kt",
+    ".kts",
+    ".java",
+    ".cs",
+    ".c",
+    ".h",
+    ".cpp",
+    ".hpp",
+    ".cc",
+    ".go",
+    ".rs",
+    ".php",
+    ".swift",
+    ".dart",
+}
+
+_DECL_PATTERNS: List[re.Pattern] = [
+    re.compile(r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_]\w*)"),
+    re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_]\w*)\s*=>"),
+    re.compile(r"^\s*(?:exports|module\.exports)\.([A-Za-z_]\w*)\s*="),
+    re.compile(r"^\s*(?:public|private|protected|internal|open|abstract|final|sealed|data|suspend|override|static|\s)*\b(?:class|interface|object|enum|struct|trait|impl)\s+([A-Za-z_]\w*)"),
+    re.compile(r"^\s*(?:public|private|protected|internal|override|suspend|inline|static|\s)*\bfun\s+(?:<[^>]+>\s*)?([A-Za-z_]\w*)\s*\("),
+    re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)"),
+    re.compile(r"^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)\s*\("),
+]
+
+_MD_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+)$")
+_SQL_CREATE_RE = re.compile(
+    r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|VIEW|INDEX|FUNCTION|TRIGGER|PROCEDURE)\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_.\"`]+)",
+    re.IGNORECASE,
+)
+_XML_TAG_OPEN_RE = re.compile(r"^\s*<([A-Za-z_][\w:.-]*)(?:\s|>|$)")
 
 
 @dataclass
@@ -194,6 +261,7 @@ class CodeChunk:
     end_line: int           # 1-based inclusive end line
     content: str            # Raw code snippet
     file_hash: str          # SHA-256 of the entire file
+    symbol: str = ""        # Structural symbol name (function/class/section)
 
 
 @dataclass
@@ -233,9 +301,11 @@ def load_gitignore_patterns(repo_root: Path) -> List[str]:
 
 
 def is_ignored(rel_posix: str, name: str, gitignore_patterns: List[str]) -> bool:
+    lower_name = name.lower()
+    if lower_name in ALLOWED_SPECIAL_FILENAMES:
+        return False
     if name in DEFAULT_IGNORE_FILES:
         return True
-    lower_name = name.lower()
     for pat in DEFAULT_IGNORE_GLOBS:
         if fnmatch.fnmatch(lower_name, pat):
             return True
@@ -249,16 +319,17 @@ def is_binary_bytes(sample: bytes) -> bool:
     return b"\x00" in sample
 
 
-def chunk_file_content(
+def _sliding_line_chunks(
+    lines: List[str],
     rel_path: str,
     abs_path: str,
-    content: str,
     file_hash: str,
+    base_line: int = 1,
     max_lines: int = 65,
     overlap_lines: int = 15,
     max_chars: int = 2400,
+    symbol: str = "",
 ) -> List[CodeChunk]:
-    lines = content.splitlines()
     if not lines:
         return []
 
@@ -271,7 +342,6 @@ def chunk_file_content(
         snippet_lines = lines[start:end]
         snippet = "\n".join(snippet_lines)
 
-        # If a single chunk exceeds max_chars (e.g., long lines), trim end line
         while len(snippet) > max_chars and (end - start) > 10:
             end -= 5
             snippet_lines = lines[start:end]
@@ -285,10 +355,11 @@ def chunk_file_content(
                 CodeChunk(
                     file_path=rel_path,
                     abs_path=abs_path,
-                    start_line=start + 1,
-                    end_line=end,
+                    start_line=base_line + start,
+                    end_line=base_line + end - 1,
                     content=snippet,
                     file_hash=file_hash,
+                    symbol=symbol,
                 )
             )
 
@@ -298,6 +369,443 @@ def chunk_file_content(
         start += step
 
     return chunks
+
+
+def _emit_block(
+    lines: List[str],
+    start_idx: int,
+    end_idx: int,
+    symbol: str,
+    rel_path: str,
+    abs_path: str,
+    file_hash: str,
+    max_block_lines: int,
+    overlap_lines: int,
+    max_chars: int,
+) -> List[CodeChunk]:
+    block_lines = lines[start_idx:end_idx]
+    snippet = "\n".join(block_lines)
+    if not snippet.strip():
+        return []
+    if len(block_lines) <= max_block_lines and len(snippet) <= max_chars:
+        return [
+            CodeChunk(
+                file_path=rel_path,
+                abs_path=abs_path,
+                start_line=start_idx + 1,
+                end_line=end_idx,
+                content=snippet,
+                file_hash=file_hash,
+                symbol=symbol,
+            )
+        ]
+    return _sliding_line_chunks(
+        block_lines,
+        rel_path=rel_path,
+        abs_path=abs_path,
+        file_hash=file_hash,
+        base_line=start_idx + 1,
+        max_lines=max_block_lines,
+        overlap_lines=overlap_lines,
+        max_chars=max_chars,
+        symbol=symbol,
+    )
+
+
+def _chunk_python_ast(
+    lines: List[str],
+    content: str,
+    rel_path: str,
+    abs_path: str,
+    file_hash: str,
+    max_block_lines: int,
+    overlap_lines: int,
+    max_chars: int,
+) -> Optional[List[CodeChunk]]:
+    try:
+        tree = ast.parse(content)
+    except SyntaxError:
+        return None
+
+    spans: List[Tuple[int, int, str]] = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            start = node.lineno
+            if getattr(node, "decorator_list", None):
+                start = min(start, *(d.lineno for d in node.decorator_list))
+            end = getattr(node, "end_lineno", None) or start
+            prefix = "class" if isinstance(node, ast.ClassDef) else "def"
+            spans.append((start - 1, end, f"{prefix} {node.name}"))
+
+    if not spans:
+        return None
+
+    spans.sort(key=lambda s: s[0])
+    chunks: List[CodeChunk] = []
+    cursor = 0
+    for s_idx, e_idx, sym in spans:
+        if s_idx > cursor:
+            chunks.extend(
+                _emit_block(
+                    lines, cursor, s_idx, "module",
+                    rel_path, abs_path, file_hash, max_block_lines, overlap_lines, max_chars,
+                )
+            )
+        chunks.extend(
+            _emit_block(
+                lines, s_idx, e_idx, sym,
+                rel_path, abs_path, file_hash, max_block_lines, overlap_lines, max_chars,
+            )
+        )
+        cursor = max(cursor, e_idx)
+
+    if cursor < len(lines):
+        chunks.extend(
+            _emit_block(
+                lines, cursor, len(lines), "module",
+                rel_path, abs_path, file_hash, max_block_lines, overlap_lines, max_chars,
+            )
+        )
+    return chunks or None
+
+
+def _match_declaration(line: str) -> Optional[str]:
+    for pat in _DECL_PATTERNS:
+        m = pat.match(line)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _chunk_brace_blocks(
+    lines: List[str],
+    rel_path: str,
+    abs_path: str,
+    file_hash: str,
+    max_block_lines: int,
+    overlap_lines: int,
+    max_chars: int,
+) -> Optional[List[CodeChunk]]:
+    n = len(lines)
+    spans: List[Tuple[int, int, str]] = []
+    i = 0
+    depth = 0
+
+    while i < n:
+        line = lines[i]
+        sym = _match_declaration(line) if depth <= 1 else None
+        if sym and "{" in line:
+            start = i
+            local_depth = line.count("{") - line.count("}")
+            j = i + 1
+            while j < n and local_depth > 0:
+                local_depth += lines[j].count("{") - lines[j].count("}")
+                j += 1
+            spans.append((start, j, sym))
+            i = j
+            depth = 0
+            continue
+        depth = max(0, depth + line.count("{") - line.count("}"))
+        i += 1
+
+    if not spans:
+        return None
+
+    chunks: List[CodeChunk] = []
+    cursor = 0
+    for s_idx, e_idx, sym in spans:
+        if s_idx > cursor:
+            chunks.extend(
+                _emit_block(
+                    lines, cursor, s_idx, "header",
+                    rel_path, abs_path, file_hash, max_block_lines, overlap_lines, max_chars,
+                )
+            )
+        chunks.extend(
+            _emit_block(
+                lines, s_idx, e_idx, sym,
+                rel_path, abs_path, file_hash, max_block_lines, overlap_lines, max_chars,
+            )
+        )
+        cursor = max(cursor, e_idx)
+
+    if cursor < n:
+        chunks.extend(
+            _emit_block(
+                lines, cursor, n, "module",
+                rel_path, abs_path, file_hash, max_block_lines, overlap_lines, max_chars,
+            )
+        )
+    return chunks or None
+
+
+def _chunk_markdown(
+    lines: List[str],
+    rel_path: str,
+    abs_path: str,
+    file_hash: str,
+    max_block_lines: int,
+    overlap_lines: int,
+    max_chars: int,
+) -> Optional[List[CodeChunk]]:
+    headings: List[Tuple[int, str]] = []
+    for idx, line in enumerate(lines):
+        m = _MD_HEADING_RE.match(line)
+        if m:
+            headings.append((idx, m.group(2).strip()[:60]))
+    if len(headings) < 2:
+        return None
+
+    chunks: List[CodeChunk] = []
+    if headings[0][0] > 0:
+        chunks.extend(
+            _emit_block(
+                lines, 0, headings[0][0], "frontmatter",
+                rel_path, abs_path, file_hash, max_block_lines, overlap_lines, max_chars,
+            )
+        )
+    for idx, (s_idx, sym) in enumerate(headings):
+        e_idx = headings[idx + 1][0] if idx + 1 < len(headings) else len(lines)
+        chunks.extend(
+            _emit_block(
+                lines, s_idx, e_idx, sym,
+                rel_path, abs_path, file_hash, max_block_lines, overlap_lines, max_chars,
+            )
+        )
+    return chunks or None
+
+
+def _chunk_sql(
+    lines: List[str],
+    rel_path: str,
+    abs_path: str,
+    file_hash: str,
+    max_block_lines: int,
+    overlap_lines: int,
+    max_chars: int,
+) -> Optional[List[CodeChunk]]:
+    starts: List[Tuple[int, str]] = []
+    for idx, line in enumerate(lines):
+        m = _SQL_CREATE_RE.match(line)
+        if m:
+            starts.append((idx, m.group(1).strip('"`')))
+    if len(starts) < 2:
+        return None
+
+    chunks: List[CodeChunk] = []
+    if starts[0][0] > 0:
+        chunks.extend(
+            _emit_block(
+                lines, 0, starts[0][0], "sql_header",
+                rel_path, abs_path, file_hash, max_block_lines, overlap_lines, max_chars,
+            )
+        )
+    for idx, (s_idx, sym) in enumerate(starts):
+        e_idx = starts[idx + 1][0] if idx + 1 < len(starts) else len(lines)
+        chunks.extend(
+            _emit_block(
+                lines, s_idx, e_idx, sym,
+                rel_path, abs_path, file_hash, max_block_lines, overlap_lines, max_chars,
+            )
+        )
+    return chunks or None
+
+
+def _chunk_xml(
+    lines: List[str],
+    rel_path: str,
+    abs_path: str,
+    file_hash: str,
+    max_block_lines: int,
+    overlap_lines: int,
+    max_chars: int,
+) -> Optional[List[CodeChunk]]:
+    if len(lines) <= max_block_lines:
+        return [
+            CodeChunk(
+                file_path=rel_path,
+                abs_path=abs_path,
+                start_line=1,
+                end_line=len(lines),
+                content="\n".join(lines),
+                file_hash=file_hash,
+                symbol=Path(rel_path).stem,
+            )
+        ]
+
+    starts: List[Tuple[int, str]] = []
+    for idx, line in enumerate(lines):
+        if line.startswith("    <") and not line.startswith("    </") and not line.startswith("    <!--"):
+            m = _XML_TAG_OPEN_RE.match(line)
+            if m:
+                starts.append((idx, m.group(1)))
+    if len(starts) < 2:
+        return None
+
+    chunks: List[CodeChunk] = []
+    if starts[0][0] > 0:
+        chunks.extend(
+            _emit_block(
+                lines, 0, starts[0][0], "xml_root",
+                rel_path, abs_path, file_hash, max_block_lines, overlap_lines, max_chars,
+            )
+        )
+    for idx, (s_idx, sym) in enumerate(starts):
+        e_idx = starts[idx + 1][0] if idx + 1 < len(starts) else len(lines)
+        chunks.extend(
+            _emit_block(
+                lines, s_idx, e_idx, sym,
+                rel_path, abs_path, file_hash, max_block_lines, overlap_lines, max_chars,
+            )
+        )
+    return chunks or None
+
+
+def chunk_file_content(
+    rel_path: str,
+    abs_path: str,
+    content: str,
+    file_hash: str,
+    max_lines: int = 65,
+    overlap_lines: int = 15,
+    max_chars: int = 2400,
+    ext: str = "",
+) -> List[CodeChunk]:
+    lines = content.splitlines()
+    if not lines:
+        return []
+
+    file_ext = (ext or Path(rel_path).suffix).lower()
+    struct_max_lines = max(max_lines, 80)
+
+    structural: Optional[List[CodeChunk]] = None
+    if file_ext == ".py":
+        structural = _chunk_python_ast(
+            lines, content, rel_path, abs_path, file_hash, struct_max_lines, overlap_lines, max_chars
+        )
+    elif file_ext in BRACE_EXTENSIONS:
+        structural = _chunk_brace_blocks(
+            lines, rel_path, abs_path, file_hash, struct_max_lines, overlap_lines, max_chars
+        )
+    elif file_ext in {".md", ".mdx"} and len(lines) > max_lines:
+        structural = _chunk_markdown(
+            lines, rel_path, abs_path, file_hash, struct_max_lines, overlap_lines, max_chars
+        )
+    elif file_ext == ".sql" and len(lines) > max_lines:
+        structural = _chunk_sql(
+            lines, rel_path, abs_path, file_hash, struct_max_lines, overlap_lines, max_chars
+        )
+    elif file_ext == ".xml":
+        structural = _chunk_xml(
+            lines, rel_path, abs_path, file_hash, struct_max_lines, overlap_lines, max_chars
+        )
+
+    if structural:
+        return structural
+
+    return _sliding_line_chunks(
+        lines,
+        rel_path=rel_path,
+        abs_path=abs_path,
+        file_hash=file_hash,
+        max_lines=max_lines,
+        overlap_lines=overlap_lines,
+        max_chars=max_chars,
+    )
+
+
+def scan_single_file(
+    root: Path,
+    fpath: Path,
+    gitignore_patterns: List[str],
+    max_file_size_bytes: int = 350 * 1024,
+    max_lines_per_chunk: int = 65,
+    overlap_lines: int = 15,
+) -> Optional[Tuple[ScannedFile, List[CodeChunk]]]:
+    if not fpath.is_file():
+        return None
+    fname = fpath.name
+    try:
+        rel_posix = fpath.relative_to(root).as_posix()
+    except ValueError:
+        return None
+
+    if is_ignored(rel_posix, fname, gitignore_patterns):
+        return None
+
+    ext = fpath.suffix.lower()
+    if ext not in CODE_EXTENSIONS and fname.lower() not in ALLOWED_SPECIAL_FILENAMES:
+        return None
+
+    try:
+        stat = fpath.stat()
+        if stat.st_size == 0 or stat.st_size > max_file_size_bytes:
+            return None
+        raw_bytes = fpath.read_bytes()
+        if is_binary_bytes(raw_bytes[:2048]):
+            return None
+        text = raw_bytes.decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+    file_hash = hashlib.sha256(raw_bytes).hexdigest()
+    line_count = len(text.splitlines())
+    is_entry = fname in ENTRY_POINT_NAMES or fname.lower() in {n.lower() for n in ENTRY_POINT_NAMES}
+
+    scanned = ScannedFile(
+        rel_path=rel_posix,
+        abs_path=str(fpath),
+        ext=ext or fname.lower(),
+        size_bytes=stat.st_size,
+        line_count=line_count,
+        file_hash=file_hash,
+        content=text,
+        is_entry_point=is_entry,
+    )
+    chunks = chunk_file_content(
+        rel_path=rel_posix,
+        abs_path=str(fpath),
+        content=text,
+        file_hash=file_hash,
+        max_lines=max_lines_per_chunk,
+        overlap_lines=overlap_lines,
+        ext=ext,
+    )
+    return scanned, chunks
+
+
+def scan_specific_files(
+    repo_path: str,
+    rel_paths: List[str],
+    max_file_size_bytes: int = 350 * 1024,
+    max_lines_per_chunk: int = 65,
+    overlap_lines: int = 15,
+) -> RepoScanResult:
+    root = Path(repo_path).resolve()
+    if not root.exists():
+        raise FileNotFoundError(f"Repository path not found: {root}")
+
+    gitignore_patterns = load_gitignore_patterns(root)
+    result = RepoScanResult(repo_root=str(root))
+    local_rag_data_dir = (Path(__file__).resolve().parent / "data").resolve()
+
+    for rel in rel_paths:
+        fpath = (root / rel).resolve()
+        if local_rag_data_dir in fpath.parents or fpath == local_rag_data_dir:
+            result.skipped_count += 1
+            continue
+        item = scan_single_file(
+            root, fpath, gitignore_patterns, max_file_size_bytes, max_lines_per_chunk, overlap_lines
+        )
+        if item is None:
+            result.skipped_count += 1
+            continue
+        scanned, chunks = item
+        result.files.append(scanned)
+        result.language_counts[scanned.ext] = result.language_counts.get(scanned.ext, 0) + 1
+        result.chunks.extend(chunks)
+
+    return result
 
 
 def scan_repository(
@@ -312,72 +820,32 @@ def scan_repository(
 
     gitignore_patterns = load_gitignore_patterns(root)
     result = RepoScanResult(repo_root=str(root))
+    local_rag_data_dir = (Path(__file__).resolve().parent / "data").resolve()
 
     for dirpath, dirnames, filenames in os.walk(root):
-        # Prune ignored directories in-place
         rel_dir = Path(dirpath).relative_to(root).as_posix()
-        dirnames[:] = [
-            d
-            for d in sorted(dirnames)
-            if d not in DEFAULT_IGNORE_DIRS
-            and not d.startswith(".venv")
-            and not is_ignored(f"{rel_dir}/{d}".lstrip("./"), d, gitignore_patterns)
-        ]
+        kept_dirs: List[str] = []
+        for d in sorted(dirnames):
+            if d in DEFAULT_IGNORE_DIRS or d.startswith(".venv"):
+                continue
+            if (Path(dirpath) / d).resolve() == local_rag_data_dir:
+                continue
+            if is_ignored(f"{rel_dir}/{d}".lstrip("./"), d, gitignore_patterns):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
 
         for fname in sorted(filenames):
             fpath = Path(dirpath) / fname
-            rel_posix = fpath.relative_to(root).as_posix()
-
-            if is_ignored(rel_posix, fname, gitignore_patterns):
-                result.skipped_count += 1
-                continue
-
-            ext = fpath.suffix.lower()
-            if ext not in CODE_EXTENSIONS and fname.lower() not in {"dockerfile", "makefile", "procfile"}:
-                result.skipped_count += 1
-                continue
-
-            try:
-                stat = fpath.stat()
-                if stat.st_size == 0 or stat.st_size > max_file_size_bytes:
-                    result.skipped_count += 1
-                    continue
-
-                raw_bytes = fpath.read_bytes()
-                if is_binary_bytes(raw_bytes[:2048]):
-                    result.skipped_count += 1
-                    continue
-
-                text = raw_bytes.decode("utf-8", errors="replace")
-            except OSError:
-                result.skipped_count += 1
-                continue
-
-            file_hash = hashlib.sha256(raw_bytes).hexdigest()
-            line_count = len(text.splitlines())
-            is_entry = fname in ENTRY_POINT_NAMES or fname.lower() in {n.lower() for n in ENTRY_POINT_NAMES}
-
-            scanned = ScannedFile(
-                rel_path=rel_posix,
-                abs_path=str(fpath),
-                ext=ext or fname.lower(),
-                size_bytes=stat.st_size,
-                line_count=line_count,
-                file_hash=file_hash,
-                content=text,
-                is_entry_point=is_entry,
+            item = scan_single_file(
+                root, fpath, gitignore_patterns, max_file_size_bytes, max_lines_per_chunk, overlap_lines
             )
+            if item is None:
+                result.skipped_count += 1
+                continue
+            scanned, chunks = item
             result.files.append(scanned)
             result.language_counts[scanned.ext] = result.language_counts.get(scanned.ext, 0) + 1
-
-            file_chunks = chunk_file_content(
-                rel_path=rel_posix,
-                abs_path=str(fpath),
-                content=text,
-                file_hash=file_hash,
-                max_lines=max_lines_per_chunk,
-                overlap_lines=overlap_lines,
-            )
-            result.chunks.extend(file_chunks)
+            result.chunks.extend(chunks)
 
     return result
