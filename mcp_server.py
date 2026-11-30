@@ -4,12 +4,13 @@ import traceback
 from pathlib import Path
 from typing import Any, Dict
 
-from indexer import clean_caches, index_repository, list_caches, search_repository
+from evaluator import evaluate_repository
+from indexer import clean_caches, compute_coverage, index_repository, list_caches, search_repository
 from summarizer import generate_project_map, summarize_search_hits
 
 SERVER_INFO = {
     "name": "local-rag",
-    "version": "2.0.0",
+    "version": "2.1.0",
 }
 
 TOOLS = [
@@ -98,6 +99,43 @@ TOOLS = [
         },
     },
     {
+        "name": "local_rag_coverage",
+        "description": "Measured (not estimated) index coverage: eligible vs fully indexed files, stale/missing/unreadable files, truncated chunks, and embedding backend health.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_path": {
+                    "type": "string",
+                    "description": "Absolute path to the repository.",
+                },
+            },
+            "required": ["repo_path"],
+        },
+    },
+    {
+        "name": "local_rag_eval",
+        "description": "Measured retrieval accuracy (Recall@1/3/k with 95% CI, MRR) against a labeled golden set. Returns status NO_EVAL_SET when none exists, in which case accuracy is NOT measured.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_path": {
+                    "type": "string",
+                    "description": "Absolute path to the repository.",
+                },
+                "eval_file": {
+                    "type": "string",
+                    "description": "Optional path to a golden set JSON (default lookup: <repo>/.local_rag_eval.json, then evals/<repo_name>.json).",
+                },
+                "top_k": {
+                    "type": "integer",
+                    "description": "Results considered per query (default: 5).",
+                    "default": 5,
+                },
+            },
+            "required": ["repo_path"],
+        },
+    },
+    {
         "name": "local_rag_cache",
         "description": "List or clean local SQLite RAG index caches.",
         "inputSchema": {
@@ -129,7 +167,9 @@ def handle_tool_call(name: str, arguments: Dict[str, Any]) -> str:
         repo_path = arguments["repo_path"]
         force = bool(arguments.get("force", False))
         stats = index_repository(repo_path, force_reindex=force)
-        return json.dumps(stats.__dict__, indent=2)
+        payload = dict(stats.__dict__)
+        payload["coverage"] = compute_coverage(repo_path)
+        return json.dumps(payload, indent=2)
 
     if name == "local_rag_search":
         repo_path = arguments["repo_path"]
@@ -162,6 +202,17 @@ def handle_tool_call(name: str, arguments: Dict[str, Any]) -> str:
         save_to_repo = bool(arguments.get("save_to_repo", True))
         out_path = str(Path(repo_path).resolve() / "PROJECT_MAP.md") if save_to_repo else None
         return generate_project_map(repo_path=repo_path, output_path=out_path)
+
+    if name == "local_rag_coverage":
+        return json.dumps(compute_coverage(arguments["repo_path"]), indent=2)
+
+    if name == "local_rag_eval":
+        res = evaluate_repository(
+            arguments["repo_path"],
+            eval_file=arguments.get("eval_file"),
+            top_k=int(arguments.get("top_k", 5)),
+        )
+        return json.dumps(res, indent=2)
 
     if name == "local_rag_cache":
         action = arguments["action"]

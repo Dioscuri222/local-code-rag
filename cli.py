@@ -13,11 +13,13 @@ from indexer import (
     DEFAULT_JINA_OLLAMA_MODEL,
     OLLAMA_BASE_URL,
     clean_caches,
+    compute_coverage,
     get_http_session,
     index_repository,
     list_caches,
     search_repository,
 )
+from evaluator import evaluate_repository
 from summarizer import (
     DEFAULT_OLLAMA_LLM,
     generate_project_map,
@@ -123,6 +125,103 @@ def index_cmd(
     table.add_row("New Chunks Embedded", str(stats.new_chunks_embedded))
     table.add_row("Elapsed Time", f"{stats.elapsed_seconds:.2f}s")
     console.print(table)
+    _print_coverage(compute_coverage(repo_root))
+
+
+def _print_coverage(cov: dict) -> None:
+    color = {"COMPLETE": "green", "INCOMPLETE": "yellow", "NOT_INDEXED": "red"}.get(cov["verdict"], "white")
+    table = Table(title="Measured Index Coverage (deterministic, not estimated)", show_header=False)
+    table.add_column("Metric", style="cyan")
+    table.add_column("Value", style="white")
+    table.add_row("Verdict", f"[bold {color}]{cov['verdict']}[/bold {color}]")
+    table.add_row(
+        "Coverage",
+        f"{cov['coverage_pct']}%  ({cov['fully_indexed_files']}/{cov['eligible_files']} eligible files fully indexed)",
+    )
+    table.add_row("Chunks", f"{cov['chunks_in_db']} in DB / {cov['chunks_expected']} expected")
+    table.add_row("Truncated chunks (text lost)", str(cov["truncated_chunks"]))
+    table.add_row("Backend", cov["backend"] + ("  [red](DEGRADED)[/red]" if cov["degraded_backend"] else ""))
+    table.add_row("Skipped by reason", ", ".join(f"{k}={v}" for k, v in cov["skipped_counts"].items()) or "-")
+    for label, key in (
+        ("Stale (changed on disk)", "stale_files"),
+        ("Missing from index", "missing_files"),
+        ("Incomplete chunk count", "incomplete_files"),
+        ("Orphaned in DB", "orphaned_db_files"),
+        ("Truncated files", "truncated_files"),
+    ):
+        if cov[key]:
+            table.add_row(label, ", ".join(cov[key]))
+    for reason, files in cov["unreadable_files"].items():
+        table.add_row(f"Unreadable ({reason})", ", ".join(files))
+    if cov["unsupported_ext_top"]:
+        table.add_row(
+            "Unsupported extensions seen",
+            ", ".join(f"{ext}={n}" for ext, n in cov["unsupported_ext_top"]),
+        )
+    console.print(table)
+
+
+@app.command("coverage")
+def coverage_cmd(
+    repo: str = typer.Argument(".", help="Repository path to verify against its index"),
+) -> None:
+    """Verify index completeness against the files on disk (no embedding, no estimation)."""
+    repo_root = str(Path(repo).resolve())
+    _print_coverage(compute_coverage(repo_root))
+
+
+@app.command("eval")
+def eval_cmd(
+    repo: str = typer.Argument(".", help="Repository path to evaluate"),
+    eval_file: Optional[str] = typer.Option(None, "--eval-file", "-e", help="Golden set JSON path"),
+    top_k: int = typer.Option(5, "--top-k", "-k", help="Results considered per query"),
+    backend: str = typer.Option("auto", "--backend", "-b", help="Embedding backend"),
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="Show every case, not just misses"),
+) -> None:
+    """Measure real retrieval accuracy (Recall@k, MRR) against a labeled golden set."""
+    repo_root = str(Path(repo).resolve())
+    res = evaluate_repository(repo_root, eval_file=eval_file, top_k=top_k, backend=backend)
+    if res["status"] != "MEASURED":
+        console.print(f"[yellow]{res['message']}[/yellow]")
+        raise typer.Exit(code=2)
+
+    table = Table(title=f"Retrieval Accuracy — {res['cases']} labeled queries", show_header=True)
+    table.add_column("Metric", style="cyan")
+    table.add_column("Result", style="bold white")
+    table.add_column("95% CI", style="white")
+    for name, m in res["metrics"].items():
+        table.add_row(
+            name.replace("recall", "Recall"),
+            f"{m['pct']}%  ({m['correct']}/{m['total']})",
+            f"{m['ci95_pct'][0]}% – {m['ci95_pct'][1]}%",
+        )
+    table.add_row("MRR", str(res["mrr"]), "")
+    console.print(table)
+    console.print(f"[dim]Golden set: {res['eval_file']} | backend: {res['backend']} | sync: {res['index_sync_mode']}[/dim]")
+
+    if res["unknown_label_files"]:
+        console.print(
+            f"[red]Label problem — expected files not in the index: {', '.join(res['unknown_label_files'])}[/red]"
+        )
+
+    rows = res["results"] if verbose else res["misses"]
+    if rows:
+        detail = Table(title="All cases" if verbose else "Misses (expected file not in top-k)", show_header=True)
+        detail.add_column("ID", style="cyan", no_wrap=True)
+        detail.add_column("Rank", justify="center")
+        detail.add_column("Query")
+        detail.add_column("Expected")
+        detail.add_column("Top hits")
+        for r in rows:
+            detail.add_row(
+                r["id"],
+                str(r["rank"]) if r["rank"] else "[red]miss[/red]",
+                r["query"],
+                ", ".join(r["expected"]),
+                ", ".join(r["top_hits"]),
+            )
+        console.print(detail)
+    console.print(f"[dim]{res['note']}[/dim]")
 
 
 @app.command("search")
