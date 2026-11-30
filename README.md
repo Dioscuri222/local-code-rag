@@ -39,17 +39,56 @@ python cli.py ask "how does incremental indexing and lexical scoring work?" --re
 
 # 5. Generate PROJECT_MAP.md for a repository
 python cli.py map --repo "C:\AI\Local RAG"
+
+# 6. Verify index completeness against the files on disk (measured, not estimated)
+python cli.py coverage "C:\AI\Local RAG"
+
+# 7. Measure real retrieval accuracy against a labeled golden set
+python cli.py eval "C:\AI\Local RAG" --verbose
+
+# 8. Manage cached index databases
+python cli.py cache list
+python cli.py cache clean --repo "C:\AI\Local RAG"
 ```
+
+---
+
+## Measuring accuracy (no estimates)
+
+Two different questions, two different measurements:
+
+**1. Coverage — "was everything actually read?"** (`coverage`, also printed after `index`)
+Deterministic. The repo is re-scanned from disk and compared against the index. A file counts as *fully indexed* only if its SHA-256 matches **and** the stored chunk count equals what the scanner produces now.
+`coverage % = fully indexed files / eligible files` — eligible = supported files that are not ignored (including ones that could not be read: too large, binary, read error). The report also lists stale/missing/incomplete files, chunks whose text was truncated, extensions that were skipped as unsupported, and whether the embedding backend fell back to the degraded `lexical-hash` mode.
+
+**2. Retrieval accuracy — "does search find the right code?"** (`eval`)
+Needs ground truth, so it runs a labeled golden set and reports **Recall@1/3/k** (with a 95% Wilson interval, because small sets are noisy) and **MRR**. If no golden set exists, it says `NO_EVAL_SET` — accuracy is *not measured*, never guessed.
+
+Golden set format (`<repo>/.local_rag_eval.json`, or `evals/<repo_name>.json` next to this tool):
+
+```json
+{
+  "cases": [
+    {"id": "jwt", "query": "where is the JWT verified", "expected": [{"file": "src/middleware/auth.js"}]},
+    {"id": "db",  "query": "database connection pool", "expected": [{"file": "src/db.js", "lines": [1, 20]}]}
+  ]
+}
+```
+
+A hit is correct when a returned chunk is in an expected file (and overlaps `lines`, if given). Write labels from the source, not from search output, and keep a mix of easy and hard queries — a golden set of only lexically obvious queries will score 100% and tell you little. Results are valid for that golden set only. The `evals/` folder and `.local_rag_eval.json` are never indexed, so labels cannot leak into search.
 
 ---
 
 ## Optional MCP Server Integration (`mcp_server.py`)
 
-`mcp_server.py` exposes a standard JSON-RPC 2.0 stdio MCP server with 4 tools:
-- `local_rag_index`
+`mcp_server.py` exposes a standard JSON-RPC 2.0 stdio MCP server with 7 tools:
+- `local_rag_index` (also returns measured `coverage`)
 - `local_rag_search`
 - `local_rag_ask`
 - `local_rag_map`
+- `local_rag_coverage`
+- `local_rag_eval`
+- `local_rag_cache`
 
 Example MCP config entry:
 ```json

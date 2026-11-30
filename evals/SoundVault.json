@@ -1,0 +1,17 @@
+{
+  "description": "Golden set for the SoundVault Android + Express project. Labels were written from the source files, independent of search output.",
+  "cases": [
+    {"id": "jwt-verify", "query": "where is the JWT access token verified for protected routes", "expected": [{"file": "soundvault-api/src/middleware/authMiddleware.js"}]},
+    {"id": "admin-only", "query": "restrict brand creation and deletion to the admin role", "expected": [{"file": "soundvault-api/src/routes/brandRoutes.js"}, {"file": "soundvault-api/src/middleware/authMiddleware.js"}]},
+    {"id": "token-storage", "query": "where are access and refresh tokens stored on the Android device", "expected": [{"file": "app/src/main/java/com/example/proj_soundvault/data/local/SessionManager.kt"}]},
+    {"id": "token-refresh", "query": "automatically refresh the access token when the server returns 401", "expected": [{"file": "app/src/main/java/com/example/proj_soundvault/data/remote/RetrofitClient.kt"}]},
+    {"id": "manifest-network", "query": "cleartext http traffic and internet permission in the Android manifest", "expected": [{"file": "app/src/main/AndroidManifest.xml"}]},
+    {"id": "users-schema", "query": "users table schema with refresh_token column", "expected": [{"file": "soundvault-api/src/schema.sql"}]},
+    {"id": "ownership-check", "query": "ownership check before updating or deleting a listing", "expected": [{"file": "soundvault-api/src/controllers/listingController.js"}]},
+    {"id": "listing-filter", "query": "multi filter search for listings by category brand and condition", "expected": [{"file": "soundvault-api/src/controllers/listingController.js"}]},
+    {"id": "bcrypt-register", "query": "bcrypt password hashing during user registration", "expected": [{"file": "soundvault-api/src/controllers/authController.js"}]},
+    {"id": "seed-admin", "query": "seed script that creates the default admin account", "expected": [{"file": "soundvault-api/seed.js"}]},
+    {"id": "login-ui", "query": "login screen composable with email and password fields", "expected": [{"file": "app/src/main/java/com/example/proj_soundvault/ui/screen/auth/LoginScreen.kt"}]},
+    {"id": "server-entry", "query": "express server entry point that registers routes and enables cors", "expected": [{"file": "soundvault-api/server.js"}]}
+  ]
+}

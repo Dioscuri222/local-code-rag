@@ -1,0 +1,17 @@
+{
+  "description": "Golden set for the LocalRAG repo itself. Labels were written from the source, independent of search output.",
+  "cases": [
+    {"id": "chunk-py-ast", "query": "how are Python functions and classes kept intact when chunking code", "expected": [{"file": "scanner.py"}]},
+    {"id": "fts5-table", "query": "where is the SQLite FTS5 virtual table created for keyword search", "expected": [{"file": "indexer.py"}]},
+    {"id": "rrf", "query": "how is reciprocal rank fusion computed to merge vector and BM25 rankings", "expected": [{"file": "indexer.py"}]},
+    {"id": "git-fast", "query": "use git diff to find only the files changed since the last indexed commit", "expected": [{"file": "indexer.py"}]},
+    {"id": "think-tags", "query": "strip thinking tags from the Ollama model response", "expected": [{"file": "summarizer.py"}]},
+    {"id": "mcp-jsonrpc", "query": "handle JSON-RPC tools/call requests and register MCP tool definitions", "expected": [{"file": "mcp_server.py"}]},
+    {"id": "cli-cache-clean", "query": "typer command that deletes cached index databases", "expected": [{"file": "cli.py"}]},
+    {"id": "ignore-rules", "query": "which directories and file globs are ignored when scanning a repository", "expected": [{"file": "scanner.py"}]},
+    {"id": "wilson-ci", "query": "compute a Wilson confidence interval for recall", "expected": [{"file": "evaluator.py"}]},
+    {"id": "lexical-fallback", "query": "offline lexical hash embedding fallback when Ollama is unreachable", "expected": [{"file": "indexer.py"}]},
+    {"id": "project-map-prompt", "query": "generate PROJECT_MAP markdown summarizing repository architecture with the local LLM", "expected": [{"file": "summarizer.py"}]},
+    {"id": "binary-size-skip", "query": "skip binary files and files larger than the maximum size", "expected": [{"file": "scanner.py"}]}
+  ]
+}
