@@ -58,7 +58,12 @@ DEFAULT_IGNORE_FILES: Set[str] = {
     "composer.lock",
     ".DS_Store",
     "Thumbs.db",
+    ".local_rag_eval.json",
 }
+
+# Tool-private folders: never indexed, so the golden sets cannot leak answers into search.
+_TOOL_DIR = Path(__file__).resolve().parent
+LOCAL_RAG_PRIVATE_DIRS: Set[Path] = {(_TOOL_DIR / "data").resolve(), (_TOOL_DIR / "evals").resolve()}
 
 DEFAULT_IGNORE_GLOBS: List[str] = [
     "*.min.js",
@@ -262,6 +267,7 @@ class CodeChunk:
     content: str            # Raw code snippet
     file_hash: str          # SHA-256 of the entire file
     symbol: str = ""        # Structural symbol name (function/class/section)
+    truncated: bool = False  # True when content was cut by max_chars (text lost)
 
 
 @dataclass
@@ -283,6 +289,12 @@ class RepoScanResult:
     chunks: List[CodeChunk] = field(default_factory=list)
     language_counts: Dict[str, int] = field(default_factory=dict)
     skipped_count: int = 0
+    # reason -> relative paths. Reasons: ignored, unsupported_ext, empty, too_large, binary, read_error
+    skipped: Dict[str, List[str]] = field(default_factory=dict)
+
+    def record_skip(self, reason: str, rel_path: str) -> None:
+        self.skipped_count += 1
+        self.skipped.setdefault(reason, []).append(rel_path)
 
 
 def load_gitignore_patterns(repo_root: Path) -> List[str]:
@@ -347,7 +359,8 @@ def _sliding_line_chunks(
             snippet_lines = lines[start:end]
             snippet = "\n".join(snippet_lines)
 
-        if len(snippet) > max_chars:
+        was_truncated = len(snippet) > max_chars
+        if was_truncated:
             snippet = snippet[:max_chars]
 
         if snippet.strip():
@@ -360,6 +373,7 @@ def _sliding_line_chunks(
                     content=snippet,
                     file_hash=file_hash,
                     symbol=symbol,
+                    truncated=was_truncated,
                 )
             )
 
@@ -621,17 +635,10 @@ def _chunk_xml(
     max_chars: int,
 ) -> Optional[List[CodeChunk]]:
     if len(lines) <= max_block_lines:
-        return [
-            CodeChunk(
-                file_path=rel_path,
-                abs_path=abs_path,
-                start_line=1,
-                end_line=len(lines),
-                content="\n".join(lines),
-                file_hash=file_hash,
-                symbol=Path(rel_path).stem,
-            )
-        ]
+        return _emit_block(
+            lines, 0, len(lines), Path(rel_path).stem,
+            rel_path, abs_path, file_hash, max_block_lines, overlap_lines, max_chars,
+        ) or None
 
     starts: List[Tuple[int, str]] = []
     for idx, line in enumerate(lines):
@@ -721,32 +728,35 @@ def scan_single_file(
     max_file_size_bytes: int = 350 * 1024,
     max_lines_per_chunk: int = 65,
     overlap_lines: int = 15,
-) -> Optional[Tuple[ScannedFile, List[CodeChunk]]]:
+) -> Tuple[Optional[Tuple[ScannedFile, List[CodeChunk]]], Optional[str]]:
+    """Returns ((scanned, chunks), None) on success or (None, skip_reason) on skip."""
     if not fpath.is_file():
-        return None
+        return None, "read_error"
     fname = fpath.name
     try:
         rel_posix = fpath.relative_to(root).as_posix()
     except ValueError:
-        return None
+        return None, "read_error"
 
     if is_ignored(rel_posix, fname, gitignore_patterns):
-        return None
+        return None, "ignored"
 
     ext = fpath.suffix.lower()
     if ext not in CODE_EXTENSIONS and fname.lower() not in ALLOWED_SPECIAL_FILENAMES:
-        return None
+        return None, "unsupported_ext"
 
     try:
         stat = fpath.stat()
-        if stat.st_size == 0 or stat.st_size > max_file_size_bytes:
-            return None
+        if stat.st_size == 0:
+            return None, "empty"
+        if stat.st_size > max_file_size_bytes:
+            return None, "too_large"
         raw_bytes = fpath.read_bytes()
         if is_binary_bytes(raw_bytes[:2048]):
-            return None
+            return None, "binary"
         text = raw_bytes.decode("utf-8", errors="replace")
     except OSError:
-        return None
+        return None, "read_error"
 
     file_hash = hashlib.sha256(raw_bytes).hexdigest()
     line_count = len(text.splitlines())
@@ -771,7 +781,7 @@ def scan_single_file(
         overlap_lines=overlap_lines,
         ext=ext,
     )
-    return scanned, chunks
+    return (scanned, chunks), None
 
 
 def scan_specific_files(
@@ -787,18 +797,17 @@ def scan_specific_files(
 
     gitignore_patterns = load_gitignore_patterns(root)
     result = RepoScanResult(repo_root=str(root))
-    local_rag_data_dir = (Path(__file__).resolve().parent / "data").resolve()
 
     for rel in rel_paths:
         fpath = (root / rel).resolve()
-        if local_rag_data_dir in fpath.parents or fpath == local_rag_data_dir:
-            result.skipped_count += 1
+        if any(d == fpath or d in fpath.parents for d in LOCAL_RAG_PRIVATE_DIRS):
+            result.record_skip("ignored", rel)
             continue
-        item = scan_single_file(
+        item, reason = scan_single_file(
             root, fpath, gitignore_patterns, max_file_size_bytes, max_lines_per_chunk, overlap_lines
         )
         if item is None:
-            result.skipped_count += 1
+            result.record_skip(reason or "read_error", rel)
             continue
         scanned, chunks = item
         result.files.append(scanned)
@@ -820,7 +829,6 @@ def scan_repository(
 
     gitignore_patterns = load_gitignore_patterns(root)
     result = RepoScanResult(repo_root=str(root))
-    local_rag_data_dir = (Path(__file__).resolve().parent / "data").resolve()
 
     for dirpath, dirnames, filenames in os.walk(root):
         rel_dir = Path(dirpath).relative_to(root).as_posix()
@@ -828,7 +836,7 @@ def scan_repository(
         for d in sorted(dirnames):
             if d in DEFAULT_IGNORE_DIRS or d.startswith(".venv"):
                 continue
-            if (Path(dirpath) / d).resolve() == local_rag_data_dir:
+            if (Path(dirpath) / d).resolve() in LOCAL_RAG_PRIVATE_DIRS:
                 continue
             if is_ignored(f"{rel_dir}/{d}".lstrip("./"), d, gitignore_patterns):
                 continue
@@ -837,11 +845,11 @@ def scan_repository(
 
         for fname in sorted(filenames):
             fpath = Path(dirpath) / fname
-            item = scan_single_file(
+            item, reason = scan_single_file(
                 root, fpath, gitignore_patterns, max_file_size_bytes, max_lines_per_chunk, overlap_lines
             )
             if item is None:
-                result.skipped_count += 1
+                result.record_skip(reason or "read_error", fpath.relative_to(root).as_posix())
                 continue
             scanned, chunks = item
             result.files.append(scanned)

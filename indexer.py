@@ -868,6 +868,108 @@ def _format_bytes(size_bytes: int) -> str:
     return f"{size_bytes / (1024 * 1024):.2f} MB"
 
 
+def compute_coverage(
+    repo_path: str,
+    custom_db_path: Optional[str] = None,
+    list_limit: int = 20,
+) -> Dict[str, Any]:
+    """
+    Deterministic, measured indexing coverage (no estimation).
+
+    Re-scans the repository from disk (no embedding) and compares it against the SQLite index:
+    a file only counts as 'fully indexed' when its SHA-256 matches the DB AND the number of
+    chunks stored equals the number the scanner produces right now.
+    """
+    root = Path(repo_path).resolve()
+    scan = scan_repository(str(root))
+    db_path = get_repo_db_path(str(root), custom_db_path)
+
+    db_hashes: Dict[str, str] = {}
+    db_chunk_counts: Dict[str, int] = {}
+    meta: Dict[str, str] = {}
+    if db_path.exists():
+        conn = sqlite3.connect(str(db_path), timeout=30.0)
+        try:
+            db_hashes = dict(conn.execute("SELECT file_path, file_hash FROM files;").fetchall())
+            db_chunk_counts = dict(
+                conn.execute("SELECT file_path, COUNT(*) FROM chunks GROUP BY file_path;").fetchall()
+            )
+            meta = dict(conn.execute("SELECT key, value FROM meta;").fetchall())
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+
+    expected_chunk_counts: Dict[str, int] = {}
+    for c in scan.chunks:
+        expected_chunk_counts[c.file_path] = expected_chunk_counts.get(c.file_path, 0) + 1
+
+    fully_indexed: List[str] = []
+    stale: List[str] = []
+    missing: List[str] = []
+    incomplete: List[str] = []
+    for f in scan.files:
+        if f.rel_path not in db_hashes:
+            missing.append(f.rel_path)
+        elif db_hashes[f.rel_path] != f.file_hash:
+            stale.append(f.rel_path)
+        elif db_chunk_counts.get(f.rel_path, 0) != expected_chunk_counts.get(f.rel_path, 0):
+            incomplete.append(f.rel_path)
+        else:
+            fully_indexed.append(f.rel_path)
+
+    on_disk = {f.rel_path for f in scan.files}
+    orphaned = sorted(set(db_hashes) - on_disk)
+
+    unreadable_reasons = ("too_large", "binary", "read_error")
+    unreadable = {r: scan.skipped.get(r, []) for r in unreadable_reasons if scan.skipped.get(r)}
+    unreadable_total = sum(len(v) for v in unreadable.values())
+    eligible = len(scan.files) + unreadable_total
+
+    ext_counter: Dict[str, int] = {}
+    for rel in scan.skipped.get("unsupported_ext", []):
+        ext = Path(rel).suffix.lower() or "(no extension)"
+        ext_counter[ext] = ext_counter.get(ext, 0) + 1
+    unsupported_top = sorted(ext_counter.items(), key=lambda kv: kv[1], reverse=True)[:10]
+
+    truncated_chunks = [c for c in scan.chunks if c.truncated]
+    truncated_files = sorted({c.file_path for c in truncated_chunks})
+
+    backend = meta.get("backend", "")
+    degraded = "lexical-hash" in backend
+
+    coverage_pct = round(100.0 * len(fully_indexed) / eligible, 1) if eligible else 100.0
+    if not db_path.exists() or not db_hashes:
+        verdict = "NOT_INDEXED"
+    elif len(fully_indexed) == eligible and not orphaned and not degraded:
+        verdict = "COMPLETE"
+    else:
+        verdict = "INCOMPLETE"
+
+    return {
+        "repo_root": str(root),
+        "db_path": str(db_path),
+        "verdict": verdict,
+        "coverage_pct": coverage_pct,
+        "eligible_files": eligible,
+        "fully_indexed_files": len(fully_indexed),
+        "stale_files": stale[:list_limit],
+        "missing_files": missing[:list_limit],
+        "incomplete_files": incomplete[:list_limit],
+        "orphaned_db_files": orphaned[:list_limit],
+        "unreadable_files": {k: v[:list_limit] for k, v in unreadable.items()},
+        "skipped_counts": {k: len(v) for k, v in scan.skipped.items()},
+        "unsupported_ext_top": unsupported_top,
+        "chunks_expected": len(scan.chunks),
+        "chunks_in_db": sum(db_chunk_counts.values()),
+        "truncated_chunks": len(truncated_chunks),
+        "truncated_files": truncated_files[:list_limit],
+        "backend": backend or "(unknown)",
+        "degraded_backend": degraded,
+        "schema_version": meta.get("schema_version", "1"),
+    }
+
+
 def list_caches() -> List[Dict[str, Any]]:
     cache_dir = _resolve_writable_cache_dir()
     items: List[Dict[str, Any]] = []
