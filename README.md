@@ -79,7 +79,7 @@ A hit is correct when a returned chunk is in an expected file (and overlaps `lin
 
 ---
 
-## Optional MCP Server Integration (`mcp_server.py`)
+## Optional MCP Server Integration for your AI Agent (`mcp_server.py`)
 
 `mcp_server.py` exposes a standard JSON-RPC 2.0 stdio MCP server with 7 tools:
 - `local_rag_index` (also returns measured `coverage`)
@@ -96,7 +96,7 @@ Example MCP config entry:
   "mcpServers": {
     "local-rag": {
       "command": "python",
-      "args": ["C:\\AI\\Local RAG\\mcp_server.py"]
+      "args": ["C:\\AI\\LocalRAG\\mcp_server.py"]
     }
   }
 }
