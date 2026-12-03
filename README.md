@@ -3,7 +3,7 @@
 A **100% local codebase indexing & summarization tool** that maps repositories and finds relevant code snippets without spending cloud AI tokens.
 
 > **Portfolio Guideline**
-> *Local RAG adalah mesin pencari kode dan asisten arsitektur 100% lokal (offline) yang dirancang untuk menghemat pemakaian token AI cloud pada laptop dengan VRAM terbatas (4GB). Proyek ini menggabungkan pencarian semantik (Jina Code Embeddings) dan keyword BM25 (SQLite FTS5) melalui Reciprocal Rank Fusion, dilengkapi AST-aware chunking, akselerator Rust (PyO3) opsional untuk I/O & dot-product paralel, server MCP untuk integrasi AI agent, serta modul evaluasi terukur (Recall@3 100% / MRR 0.9583 pada 12-case golden set).*
+> *Local RAG is a 100% local (offline) code search engine and architecture assistant, designed to reduce cloud-based AI token consumption on laptops with limited VRAM (4GB). The project combines semantic search (Jina Code Embeddings) with keyword-based BM25 (SQLite FTS5) via Reciprocal Rank Fusion. It features AST-aware chunking, an optional Rust-based accelerator (PyO3) for I/O and parallel dot-product operations, an MCP server for AI agent integration, and a scalable evaluation module (achieving 100% Recall@3 and an MRR of 0.9583 on a 12-case golden set).*
 
 ---
 
