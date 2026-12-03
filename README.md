@@ -1,6 +1,9 @@
 # Local RAG - Hybrid Codebase Explorer
 
-A **100% local codebase indexing & summarization tool** tailored, that maps repositories and finds relevant code snippets without spending cloud AI tokens.
+A **100% local codebase indexing & summarization tool** that maps repositories and finds relevant code snippets without spending cloud AI tokens.
+
+> **Portfolio Guideline**
+> *Local RAG adalah mesin pencari kode dan asisten arsitektur 100% lokal (offline) yang dirancang untuk menghemat pemakaian token AI cloud pada laptop dengan VRAM terbatas (4GB). Proyek ini menggabungkan pencarian semantik (Jina Code Embeddings) dan keyword BM25 (SQLite FTS5) melalui Reciprocal Rank Fusion, dilengkapi AST-aware chunking, akselerator Rust (PyO3) opsional untuk I/O & dot-product paralel, server MCP untuk integrasi AI agent, serta modul evaluasi terukur (Recall@3 100% / MRR 0.9583 pada 12-case golden set).*
 
 ---
 
@@ -23,33 +26,33 @@ A **100% local codebase indexing & summarization tool** tailored, that maps repo
 
 ## CLI Usage
 
-Run from `C:\AI\Local RAG`:
+Run from `C:\AI\LocalRAG`:
 
 ```powershell
 # 1. Check GPU, PyTorch CUDA, and Ollama model status
 python cli.py status
 
-# 2. Index a repository (incremental — caches vectors in .cache/)
-python cli.py index "C:\AI\Local RAG"
+# 2. Index a repository (incremental — caches vectors in data/)
+python cli.py index "C:\AI\LocalRAG"
 
 # 3. Stage 1 Only: Fast semantic + hybrid code search
-python cli.py search "where are vector embeddings stored in SQLite?" --repo "C:\AI\Local RAG" --top-k 5
+python cli.py search "where are vector embeddings stored in SQLite?" --repo "C:\AI\LocalRAG" --top-k 5
 
 # 4. Stage 1 + Stage 2: Search code and summarize the answer with Qwen3.5-4B
-python cli.py ask "how does incremental indexing and lexical scoring work?" --repo "C:\AI\Local RAG"
+python cli.py ask "how does incremental indexing and lexical scoring work?" --repo "C:\AI\LocalRAG"
 
 # 5. Generate PROJECT_MAP.md for a repository
-python cli.py map --repo "C:\AI\Local RAG"
+python cli.py map --repo "C:\AI\LocalRAG"
 
 # 6. Verify index completeness against the files on disk (measured, not estimated)
-python cli.py coverage "C:\AI\Local RAG"
+python cli.py coverage "C:\AI\LocalRAG"
 
 # 7. Measure real retrieval accuracy against a labeled golden set
-python cli.py eval "C:\AI\Local RAG" --verbose
+python cli.py eval "C:\AI\LocalRAG" --verbose
 
 # 8. Manage cached index databases
 python cli.py cache list
-python cli.py cache clean --repo "C:\AI\Local RAG"
+python cli.py cache clean --repo "C:\AI\LocalRAG"
 ```
 
 ---
@@ -106,6 +109,16 @@ Example MCP config entry:
 
 ---
 
-## Roadmap
+## Optional Rust Hybrid Accelerator (`rust_core/`)
 
-- **Optional Rust Hybrid Accelerator (`PyO3` / `maturin`):** Planned in [PLAN_RUST_HYBRID.md](PLAN_RUST_HYBRID.md) to accelerate file walking, SHA-256 hashing, and cosine top-k scoring on large repositories while keeping pure-Python fallback intact.
+`local_rag_core` is an optional `PyO3` + `rayon` + `sha2` extension ([PLAN_RUST_HYBRID.md](PLAN_RUST_HYBRID.md)) that accelerates parallel file reading/SHA-256 hashing (`read_and_hash_files`) and raw SQLite BLOB dot-product scoring (`cosine_scores`), with automatic pure-Python/NumPy fallback when not compiled.
+
+- **Measured Benchmarks:**
+  - `scan_repository` on `OpenAmika` (195 files, 4,849 chunks, best of 3 warm runs): **527.1 ms (Rust)** vs **799.7 ms (Python)** (**1.52x / +34.1% faster**, 100% hash & chunk parity).
+  - `cosine_scores` on 5,000 × 768-d vectors: **9.2 ms (Rust)** vs **12.6 ms (NumPy)** (**~27% faster**, `max_diff = 1.27e-07`).
+
+```powershell
+# Optional build (requires Rust toolchain + MSVC C++ Build Tools + maturin)
+python -m maturin build --release --manifest-path rust_core/Cargo.toml -i python
+pip install --force-reinstall --no-deps rust_core/target/wheels/local_rag_core-*.whl
+```
