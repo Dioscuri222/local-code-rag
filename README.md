@@ -6,16 +6,17 @@ A **100% local codebase indexing & summarization tool** tailored, that maps repo
 
 ## Architecture (2-Stage Hybrid)
 
-1. **Stage 1 — Semantic + Hybrid Code Search (`indexer.py`)**
-   - **Model:** `jina-embeddings-v2-base-code` (runs via Ollama `unclemusclez/jina-embeddings-v2-base-code` or PyTorch CUDA FP16 `jinaai/jina-embeddings-v2-base-code`).
-   - **Storage:** Incremental SQLite vector store (`C:\AI\Local RAG\.cache\<repo_name>_<hash>\index.db`) with SHA-256 file change detection. Only modified files are re-embedded on subsequent runs.
-   - **Scoring:** Vectorized cosine similarity combined with a lexical identifier/path boost and per-file diversification.
+1. **Stage 1 — Semantic + BM25 Hybrid Code Search (`scanner.py`, `indexer.py`)**
+   - **Model:** `jina-embeddings-v2-base-code` (runs via Ollama `unclemusclez/jina-embeddings-v2-base-code`, PyTorch CUDA FP16 `jinaai/jina-embeddings-v2-base-code`, or offline lexical-hash fallback).
+   - **Chunking:** AST-aware Python chunking (splits large classes per method as `ClassName.method_name`), comment/string-aware brace block chunking for JS/TS/Go/Rust/C-family, and non-truncating long-line splitting.
+   - **Storage & Sync:** Incremental SQLite + FTS5 store (`data/<repo_name>_<hash>.db`) with SHA-256 change detection, git-fast incremental sync, and automatic sync on `search` (`auto_index=True`).
+   - **Scoring:** Vectorized cosine similarity fused with SQLite FTS5 BM25 via Reciprocal Rank Fusion (RRF), lexical bonus, and per-file diversification. Module-level embedder caching avoids reload thrashing between consecutive queries and unloads VRAM before Stage 2 LLM calls.
 
 2. **Stage 2 — Local Code Summarizer (`summarizer.py`)**
-   - **Runtime:** Ollama (`http://localhost:11434`)
-   - **Model:** `hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M` (~2.7 GB VRAM footprint, configured with `think: false` and `num_ctx: 4096` for fast, low-VRAM inference).
+   - **Runtime:** Ollama (`http://127.0.0.1:11434`)
+   - **Model:** `qwen3.5-4b-code:latest` / `hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M` (~2.7 GB VRAM footprint, configured with `think: false`, `num_ctx: 4096`, and context-budget guarding).
    - **Capabilities:**
-     - Synthesize concise answers with exact file and line citations from Stage 1 search hits (`ask`).
+     - Synthesize concise answers with exact file and line citations from Stage 1 search hits (`ask`), with distinct handling for offline vs timeout errors.
      - Generate a comprehensive `PROJECT_MAP.md` summarizing repository architecture and entry points (`map`).
 
 ---
@@ -81,10 +82,11 @@ A hit is correct when a returned chunk is in an expected file (and overlaps `lin
 
 ## Optional MCP Server Integration for your AI Agent (`mcp_server.py`)
 
-`mcp_server.py` exposes a standard JSON-RPC 2.0 stdio MCP server with 7 tools:
+`mcp_server.py` exposes a standard JSON-RPC 2.0 stdio MCP server with 8 tools:
 - `local_rag_index` (also returns measured `coverage`)
-- `local_rag_search`
-- `local_rag_ask`
+- `local_rag_search` *(preferred for coding agents)*
+- `local_rag_read_range` *(read exact line ranges around search hits without loading whole files)*
+- `local_rag_ask` *(best for human CLI/Q&A)*
 - `local_rag_map`
 - `local_rag_coverage`
 - `local_rag_eval`
@@ -101,3 +103,9 @@ Example MCP config entry:
   }
 }
 ```
+
+---
+
+## Roadmap
+
+- **Optional Rust Hybrid Accelerator (`PyO3` / `maturin`):** Planned in [PLAN_RUST_HYBRID.md](PLAN_RUST_HYBRID.md) to accelerate file walking, SHA-256 hashing, and cosine top-k scoring on large repositories while keeping pure-Python fallback intact.
