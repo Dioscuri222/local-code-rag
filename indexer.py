@@ -13,6 +13,11 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import numpy as np
 import requests
 
+try:
+    import local_rag_core as _rust_core  # Optional PyO3 Rust accelerator
+except ImportError:
+    _rust_core = None
+
 from scanner import CodeChunk, RepoScanResult, scan_repository, scan_specific_files
 
 SCHEMA_VERSION = "2"
@@ -800,18 +805,27 @@ def search_repository(
 
     dim = q_vec.shape[0]
     valid_rows = []
-    vec_list = []
-    for row in rows:
-        arr = np.frombuffer(row[7], dtype=np.float32)
-        if arr.shape[0] == dim:
-            valid_rows.append(row)
-            vec_list.append(arr)
-
-    if not vec_list:
-        return []
-
-    matrix = np.vstack(vec_list)
-    semantic_scores = matrix @ q_vec
+    if _rust_core is not None:
+        raw_scores = _rust_core.cosine_scores([row[7] for row in rows], q_vec.tolist())
+        score_list: List[float] = []
+        for row, sc in zip(rows, raw_scores):
+            if sc is not None:
+                valid_rows.append(row)
+                score_list.append(sc)
+        if not score_list:
+            return []
+        semantic_scores = np.array(score_list, dtype=np.float32)
+    else:
+        vec_list = []
+        for row in rows:
+            arr = np.frombuffer(row[7], dtype=np.float32)
+            if arr.shape[0] == dim:
+                valid_rows.append(row)
+                vec_list.append(arr)
+        if not vec_list:
+            return []
+        matrix = np.vstack(vec_list)
+        semantic_scores = matrix @ q_vec
 
     # Compute 1-based vector rank per chunk_id
     order = np.argsort(-semantic_scores)

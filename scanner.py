@@ -7,6 +7,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+try:
+    import local_rag_core as _rust_core  # Optional PyO3 Rust accelerator
+except ImportError:
+    _rust_core = None
+
 DEFAULT_IGNORE_DIRS: Set[str] = {
     ".git",
     ".hg",
@@ -907,6 +912,7 @@ def scan_repository(
     gitignore_patterns = load_gitignore_patterns(root)
     result = RepoScanResult(repo_root=str(root))
 
+    candidates: List[Tuple[str, Path, str, str]] = []
     for dirpath, dirnames, filenames in os.walk(root):
         rel_dir = Path(dirpath).relative_to(root).as_posix()
         kept_dirs: List[str] = []
@@ -922,11 +928,56 @@ def scan_repository(
 
         for fname in sorted(filenames):
             fpath = Path(dirpath) / fname
+            rel_posix = fpath.relative_to(root).as_posix()
+            if is_ignored(rel_posix, fname, gitignore_patterns):
+                result.record_skip("ignored", rel_posix)
+                continue
+            ext = fpath.suffix.lower()
+            if ext not in CODE_EXTENSIONS and fname.lower() not in ALLOWED_SPECIAL_FILENAMES:
+                result.record_skip("unsupported_ext", rel_posix)
+                continue
+            candidates.append((rel_posix, fpath, ext, fname))
+
+    if _rust_core is not None and candidates:
+        entry_lower = {n.lower() for n in ENTRY_POINT_NAMES}
+        rust_rows = _rust_core.read_and_hash_files(
+            [str(c[1]) for c in candidates], max_file_size_bytes
+        )
+        for (rel_posix, fpath, ext, fname), (status, size_bytes, file_hash, text) in zip(
+            candidates, rust_rows
+        ):
+            if status != "ok":
+                result.record_skip(status, rel_posix)
+                continue
+            scanned = ScannedFile(
+                rel_path=rel_posix,
+                abs_path=str(fpath),
+                ext=ext or fname.lower(),
+                size_bytes=int(size_bytes),
+                line_count=len(text.splitlines()),
+                file_hash=file_hash,
+                content=text,
+                is_entry_point=(fname in ENTRY_POINT_NAMES or fname.lower() in entry_lower),
+            )
+            chunks = chunk_file_content(
+                rel_path=rel_posix,
+                abs_path=str(fpath),
+                content=text,
+                file_hash=file_hash,
+                max_lines=max_lines_per_chunk,
+                overlap_lines=overlap_lines,
+                ext=ext,
+            )
+            result.files.append(scanned)
+            result.language_counts[scanned.ext] = result.language_counts.get(scanned.ext, 0) + 1
+            result.chunks.extend(chunks)
+    else:
+        for rel_posix, fpath, _, _ in candidates:
             item, reason = scan_single_file(
                 root, fpath, gitignore_patterns, max_file_size_bytes, max_lines_per_chunk, overlap_lines
             )
             if item is None:
-                result.record_skip(reason or "read_error", fpath.relative_to(root).as_posix())
+                result.record_skip(reason or "read_error", rel_posix)
                 continue
             scanned, chunks = item
             result.files.append(scanned)
