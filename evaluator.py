@@ -124,7 +124,9 @@ def evaluate_repository(
             ):
                 unknown_label_files.append(exp["file"])
 
-        hits = search_repository(str(root), query=case["query"], top_k=top_k, backend=backend)
+        hits = search_repository(
+            str(root), query=case["query"], top_k=top_k, backend=backend, auto_index=False
+        )
         rank: Optional[int] = None
         for pos, hit in enumerate(hits, 1):
             if any(_hit_matches(hit.file_path, hit.start_line, hit.end_line, e) for e in expected):

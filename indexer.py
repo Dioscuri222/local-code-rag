@@ -307,6 +307,21 @@ class JinaCodeEmbedder:
                 pass
 
 
+_EMBEDDER_CACHE: Dict[str, JinaCodeEmbedder] = {}
+
+
+def _get_cached_embedder(backend: str = "auto") -> JinaCodeEmbedder:
+    if backend not in _EMBEDDER_CACHE:
+        _EMBEDDER_CACHE[backend] = JinaCodeEmbedder(backend=backend)
+    return _EMBEDDER_CACHE[backend]
+
+
+def unload_cached_embedder() -> None:
+    for emb in _EMBEDDER_CACHE.values():
+        emb.unload()
+    _EMBEDDER_CACHE.clear()
+
+
 def init_db(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
@@ -684,11 +699,20 @@ def index_repository(
     )
 
 
+_QUERY_STOPWORDS: Set[str] = {
+    "where", "what", "when", "which", "who", "whom", "whose", "why", "how",
+    "the", "and", "or", "not", "for", "with", "from", "this", "that", "these", "those",
+    "into", "onto", "upon", "about", "after", "before", "between", "under", "over",
+    "are", "was", "were", "been", "being", "have", "has", "had", "does", "did", "can", "could",
+    "will", "would", "should", "may", "might", "file", "files", "code", "handled", "used", "using",
+}
+
+
 def compute_lexical_bonus(query: str, file_path: str, content: str) -> float:
     tokens = [
         t.lower()
         for t in re.findall(r"[a-zA-Z0-9_]{3,}", query)
-        if t.lower() not in {"where", "what", "how", "the", "and", "for", "with", "from", "this", "that", "file", "code", "handled", "does", "used"}
+        if t.lower() not in _QUERY_STOPWORDS
     ]
     if not tokens:
         return 0.0
@@ -709,7 +733,7 @@ def _build_fts5_query(query: str) -> str:
     clean_tokens: List[str] = []
     for tok in tokens:
         low = tok.lower()
-        if low in {"where", "what", "how", "the", "and", "or", "not", "for", "with", "from", "this", "that"}:
+        if low in _QUERY_STOPWORDS:
             continue
         if low not in seen:
             seen.add(low)
@@ -727,31 +751,25 @@ def search_repository(
     auto_index: bool = True,
     max_chunks_per_file: int = 2,
 ) -> List[SearchHit]:
-    db_path = get_repo_db_path(repo_path, custom_db_path)
-    if not db_path.exists() and auto_index:
+    if auto_index:
         index_repository(repo_path, backend=backend, custom_db_path=custom_db_path)
+
+    db_path = get_repo_db_path(repo_path, custom_db_path)
+    if not db_path.exists():
+        return []
 
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     try:
         if _needs_schema_migration(conn):
             conn.close()
-            if auto_index:
-                index_repository(
-                    repo_path, backend=backend, force_reindex=True, custom_db_path=custom_db_path
-                )
+            index_repository(
+                repo_path, backend=backend, force_reindex=True, custom_db_path=custom_db_path
+            )
             conn = sqlite3.connect(str(db_path), timeout=30.0)
 
         rows = conn.execute(
             "SELECT id, file_path, abs_path, start_line, end_line, symbol, content, embedding FROM chunks;"
         ).fetchall()
-
-        if not rows and auto_index:
-            conn.close()
-            index_repository(repo_path, backend=backend, custom_db_path=custom_db_path)
-            conn = sqlite3.connect(str(db_path), timeout=30.0)
-            rows = conn.execute(
-                "SELECT id, file_path, abs_path, start_line, end_line, symbol, content, embedding FROM chunks;"
-            ).fetchall()
 
         if not rows:
             return []
@@ -777,9 +795,8 @@ def search_repository(
     finally:
         conn.close()
 
-    embedder = JinaCodeEmbedder(backend=backend)
+    embedder = _get_cached_embedder(backend)
     q_vec = embedder.encode([query])[0]
-    embedder.unload()
 
     dim = q_vec.shape[0]
     valid_rows = []

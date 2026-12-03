@@ -35,7 +35,7 @@ TOOLS = [
     },
     {
         "name": "local_rag_search",
-        "description": "Stage 1: Semantic + hybrid code search over a local repository using jina-embeddings-v2-base-code.",
+        "description": "Stage 1 (Preferred for coding agents): Fast semantic + BM25 hybrid code search returning exact file paths, symbols, line ranges, and snippets.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -57,8 +57,34 @@ TOOLS = [
         },
     },
     {
+        "name": "local_rag_read_range",
+        "description": "Read a specific 1-based line range from a file inside the repository without loading the whole file (use after local_rag_search to inspect surrounding context).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_path": {
+                    "type": "string",
+                    "description": "Absolute path to the repository.",
+                },
+                "file_path": {
+                    "type": "string",
+                    "description": "Relative path from repo_path (or absolute path inside repo_path).",
+                },
+                "start_line": {
+                    "type": "integer",
+                    "description": "1-based inclusive start line.",
+                },
+                "end_line": {
+                    "type": "integer",
+                    "description": "1-based inclusive end line.",
+                },
+            },
+            "required": ["repo_path", "file_path", "start_line", "end_line"],
+        },
+    },
+    {
         "name": "local_rag_ask",
-        "description": "Stage 1 (Jina search) + Stage 2 (Qwen3.5-4B on Ollama): Retrieve relevant code chunks and answer a question locally.",
+        "description": "Stage 1 (Jina search) + Stage 2 (Qwen3.5-4B on Ollama): Best for human Q&A; coding agents should prefer local_rag_search + local_rag_read_range for exact code.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -202,6 +228,26 @@ def handle_tool_call(name: str, arguments: Dict[str, Any]) -> str:
         save_to_repo = bool(arguments.get("save_to_repo", True))
         out_path = str(Path(repo_path).resolve() / "PROJECT_MAP.md") if save_to_repo else None
         return generate_project_map(repo_path=repo_path, output_path=out_path)
+
+    if name == "local_rag_read_range":
+        root = Path(arguments["repo_path"]).resolve()
+        raw_fp = Path(arguments["file_path"])
+        target = (raw_fp if raw_fp.is_absolute() else (root / raw_fp)).resolve()
+        try:
+            rel = target.relative_to(root).as_posix()
+        except ValueError:
+            raise ValueError(f"Access denied: '{arguments['file_path']}' is outside repo_path.")
+        if not target.is_file():
+            raise FileNotFoundError(f"File not found: {rel}")
+
+        all_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        total = len(all_lines)
+        start = max(1, int(arguments["start_line"]))
+        end = min(total, int(arguments["end_line"]))
+        if start > end:
+            return f"File `{rel}` has {total} lines (requested {start}-{end} is empty)."
+        numbered = "\n".join(f"{ln}: {all_lines[ln - 1]}" for ln in range(start, end + 1))
+        return f"### `{rel}` (lines {start}-{end} of {total})\n```\n{numbered}\n```"
 
     if name == "local_rag_coverage":
         return json.dumps(compute_coverage(arguments["repo_path"]), indent=2)

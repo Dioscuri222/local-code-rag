@@ -4,7 +4,7 @@ from typing import Dict, List, Optional
 
 import requests
 
-from indexer import OLLAMA_BASE_URL, SearchHit, get_http_session
+from indexer import OLLAMA_BASE_URL, SearchHit, get_http_session, unload_cached_embedder
 from scanner import RepoScanResult, scan_repository
 
 DEFAULT_OLLAMA_LLM = "qwen3.5-4b-code:latest"
@@ -45,9 +45,11 @@ def call_ollama_chat(
     user_prompt: str,
     model: str = DEFAULT_OLLAMA_LLM,
     ollama_url: str = OLLAMA_BASE_URL,
-    num_ctx: int = 3072,
+    num_ctx: int = 4096,
     max_tokens: int = 600,
 ) -> str:
+    # Free Stage 1 embedder VRAM before loading Stage 2 LLM on 4GB GPUs
+    unload_cached_embedder()
     resolved_model = resolve_ollama_model(model, ollama_url)
     payload = {
         "model": resolved_model,
@@ -85,14 +87,20 @@ def summarize_search_hits(
         return "No matching code chunks were found in the repository."
 
     context_blocks: List[str] = []
+    total_chars = 0
+    max_total_chars = 9500
     for i, hit in enumerate(hits, 1):
         snippet = hit.content
         if len(snippet) > 1400:
             snippet = snippet[:1400] + "\n... [truncated]"
-        context_blocks.append(
+        block = (
             f"###Match #{i}: `{hit.file_path}` (Lines {hit.start_line}-{hit.end_line}, Score: {hit.hybrid_score})\n"
             f"```\n{snippet}\n```"
         )
+        if context_blocks and (total_chars + len(block)) > max_total_chars:
+            break
+        context_blocks.append(block)
+        total_chars += len(block)
 
     joined_context = "\n\n".join(context_blocks)
     system_prompt = (
@@ -114,8 +122,12 @@ def summarize_search_hits(
             model=model,
             ollama_url=ollama_url,
         )
-    except Exception:
+    except requests.ConnectionError:
         return f"*(Ollama daemon is offline — showing top {len(hits)} retrieved code chunks directly)*\n\n{joined_context}"
+    except requests.Timeout:
+        return f"*(Ollama request timed out — showing top {len(hits)} retrieved code chunks directly)*\n\n{joined_context}"
+    except Exception as exc:
+        return f"*(Ollama summarization failed: {exc} — showing top {len(hits)} retrieved code chunks directly)*\n\n{joined_context}"
 
 
 def build_compact_tree(scan: RepoScanResult, max_files: int = 80) -> str:

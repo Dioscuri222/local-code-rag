@@ -359,11 +359,23 @@ def _sliding_line_chunks(
             snippet_lines = lines[start:end]
             snippet = "\n".join(snippet_lines)
 
-        was_truncated = len(snippet) > max_chars
-        if was_truncated:
-            snippet = snippet[:max_chars]
-
-        if snippet.strip():
+        if len(snippet) > max_chars:
+            for offset in range(0, len(snippet), max_chars):
+                part = snippet[offset : offset + max_chars]
+                if part.strip():
+                    chunks.append(
+                        CodeChunk(
+                            file_path=rel_path,
+                            abs_path=abs_path,
+                            start_line=base_line + start,
+                            end_line=base_line + end - 1,
+                            content=part,
+                            file_hash=file_hash,
+                            symbol=symbol,
+                            truncated=False,
+                        )
+                    )
+        elif snippet.strip():
             chunks.append(
                 CodeChunk(
                     file_path=rel_path,
@@ -373,7 +385,7 @@ def _sliding_line_chunks(
                     content=snippet,
                     file_hash=file_hash,
                     symbol=symbol,
-                    truncated=was_truncated,
+                    truncated=False,
                 )
             )
 
@@ -426,6 +438,14 @@ def _emit_block(
     )
 
 
+def _node_span(node: ast.AST) -> Tuple[int, int]:
+    start = node.lineno
+    if getattr(node, "decorator_list", None):
+        start = min(start, *(d.lineno for d in node.decorator_list))
+    end = getattr(node, "end_lineno", None) or start
+    return start - 1, end
+
+
 def _chunk_python_ast(
     lines: List[str],
     content: str,
@@ -443,13 +463,24 @@ def _chunk_python_ast(
 
     spans: List[Tuple[int, int, str]] = []
     for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            start = node.lineno
-            if getattr(node, "decorator_list", None):
-                start = min(start, *(d.lineno for d in node.decorator_list))
-            end = getattr(node, "end_lineno", None) or start
-            prefix = "class" if isinstance(node, ast.ClassDef) else "def"
-            spans.append((start - 1, end, f"{prefix} {node.name}"))
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            s, e = _node_span(node)
+            spans.append((s, e, f"def {node.name}"))
+        elif isinstance(node, ast.ClassDef):
+            cs, ce = _node_span(node)
+            methods = [m for m in node.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            if (ce - cs) > max_block_lines and methods:
+                m_cursor = cs
+                for m in methods:
+                    ms, me = _node_span(m)
+                    if ms > m_cursor:
+                        spans.append((m_cursor, ms, f"class {node.name}"))
+                    spans.append((ms, me, f"def {node.name}.{m.name}"))
+                    m_cursor = max(m_cursor, me)
+                if m_cursor < ce:
+                    spans.append((m_cursor, ce, f"class {node.name}"))
+            else:
+                spans.append((cs, ce, f"class {node.name}"))
 
     if not spans:
         return None
@@ -491,6 +522,48 @@ def _match_declaration(line: str) -> Optional[str]:
     return None
 
 
+def _count_code_braces(line: str, in_block_comment: bool) -> Tuple[int, int, bool]:
+    """Count { and } outside // comments, /* */ block comments, and string literals."""
+    opens = 0
+    closes = 0
+    quote: Optional[str] = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_block_comment:
+            if ch == "*" and i + 1 < n and line[i + 1] == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = line[i + 1]
+            if nxt == "/":
+                break
+            if nxt == "*":
+                in_block_comment = True
+                i += 2
+                continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+        elif ch == "{":
+            opens += 1
+        elif ch == "}":
+            closes += 1
+        i += 1
+    return opens, closes, in_block_comment
+
+
 def _chunk_brace_blocks(
     lines: List[str],
     rel_path: str,
@@ -504,22 +577,26 @@ def _chunk_brace_blocks(
     spans: List[Tuple[int, int, str]] = []
     i = 0
     depth = 0
+    in_comment = False
 
     while i < n:
         line = lines[i]
-        sym = _match_declaration(line) if depth <= 1 else None
-        if sym and "{" in line:
+        opens, closes, next_comment = _count_code_braces(line, in_comment)
+        sym = _match_declaration(line) if (depth <= 1 and not in_comment) else None
+        in_comment = next_comment
+        if sym and opens > 0:
             start = i
-            local_depth = line.count("{") - line.count("}")
+            local_depth = opens - closes
             j = i + 1
             while j < n and local_depth > 0:
-                local_depth += lines[j].count("{") - lines[j].count("}")
+                o2, c2, in_comment = _count_code_braces(lines[j], in_comment)
+                local_depth += o2 - c2
                 j += 1
             spans.append((start, j, sym))
             i = j
             depth = 0
             continue
-        depth = max(0, depth + line.count("{") - line.count("}"))
+        depth = max(0, depth + opens - closes)
         i += 1
 
     if not spans:
