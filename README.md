@@ -26,7 +26,7 @@ A **100% local codebase indexing & summarization tool** that maps repositories a
 
 ## CLI Usage
 
-Run from `C:\AI\LocalRAG`:
+Run from `your-directory\LocalRAG`:
 
 ```powershell
 # 1. Check GPU, PyTorch CUDA, and Ollama model status
