@@ -24,35 +24,49 @@ A **100% local codebase indexing & summarization tool** that maps repositories a
 
 ---
 
+## Quick Setup
+
+```bash
+git clone https://github.com/Dioscuri222/local-code-rag.git
+cd local-code-rag
+pip install -r requirements.txt
+
+# Pull local embedding & summarizer models in Ollama
+ollama pull unclemusclez/jina-embeddings-v2-base-code
+ollama pull hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M
+```
+
+---
+
 ## CLI Usage
 
-Run from `your-directory\LocalRAG`:
+Run from `your-directory/LocalRAG`:
 
-```powershell
+```bash
 # 1. Check GPU, PyTorch CUDA, and Ollama model status
 python cli.py status
 
 # 2. Index a repository (incremental — caches vectors in data/)
-python cli.py index "C:\AI\LocalRAG"
+python cli.py index "/path/to/your/repo"
 
 # 3. Stage 1 Only: Fast semantic + hybrid code search
-python cli.py search "where are vector embeddings stored in SQLite?" --repo "C:\AI\LocalRAG" --top-k 5
+python cli.py search "where are vector embeddings stored in SQLite?" --repo "/path/to/your/repo" --top-k 5
 
 # 4. Stage 1 + Stage 2: Search code and summarize the answer with Qwen3.5-4B
-python cli.py ask "how does incremental indexing and lexical scoring work?" --repo "C:\AI\LocalRAG"
+python cli.py ask "how does incremental indexing and lexical scoring work?" --repo "/path/to/your/repo"
 
 # 5. Generate PROJECT_MAP.md for a repository
-python cli.py map --repo "C:\AI\LocalRAG"
+python cli.py map --repo "/path/to/your/repo"
 
 # 6. Verify index completeness against the files on disk (measured, not estimated)
-python cli.py coverage "C:\AI\LocalRAG"
+python cli.py coverage "/path/to/your/repo"
 
 # 7. Measure real retrieval accuracy against a labeled golden set
-python cli.py eval "C:\AI\LocalRAG" --verbose
+python cli.py eval "/path/to/your/repo" --verbose
 
 # 8. Manage cached index databases
 python cli.py cache list
-python cli.py cache clean --repo "C:\AI\LocalRAG"
+python cli.py cache clean --repo "/path/to/your/repo"
 ```
 
 ---
@@ -101,7 +115,7 @@ Example MCP config entry:
   "mcpServers": {
     "local-rag": {
       "command": "python",
-      "args": ["C:\\AI\\LocalRAG\\mcp_server.py"]
+      "args": ["/path/to/your-directory/LocalRAG/mcp_server.py"]
     }
   }
 }
