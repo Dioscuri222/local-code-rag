@@ -4,7 +4,7 @@ A **100% local codebase indexing & summarization tool** that maps repositories a
 
 > **Portfolio Guideline**
 > - *The Problem: AI coding assistants burn through cloud tokens and risk exposing private code when scanning entire repositories from scratch, while heavy local LLMs fail on entry-level laptops (4GB VRAM).*
-> - *Real-World Scenario: Imagine onboarding onto an unfamiliar 200-file repo (like `OpenAmika`) on a 4GB VRAM laptop and needing to fix a bug without burning cloud API credits. Instead of letting the AI read dozens of files, `LocalRAG` maps the repo into `PROJECT_MAP.md`, uses hybrid search (Jina Code Embeddings + SQLite FTS5 BM25 fused via RRF) to pinpoint the exact function and line range, and hands only those snippets to the coding agent via MCP (`local_rag_search` + `local_rag_read_range`).*
+> - *Real-World Scenario: Imagine onboarding onto an unfamiliar 200-file repo on a 4GB VRAM laptop and needing to fix a bug without burning cloud API credits. Instead of letting the AI read dozens of files, `LocalRAG` maps the repo into `PROJECT_MAP.md`, uses hybrid search (Jina Code Embeddings + SQLite FTS5 BM25 fused via RRF) to pinpoint the exact function and line range, and hands only those snippets to the coding agent via MCP (`local_rag_search` + `local_rag_read_range`).*
 > - *Key Engineering Highlights: AST/brace-aware chunking, SHA-256 + `git diff` incremental auto-sync, hardware-aware VRAM handoff (`Qwen3.5-4B Q4_K_M`), optional PyO3 Rust accelerator (`1.52x` faster scan on 195 files / `~27%` faster cosine scoring), and measured retrieval evaluation (`100% Recall@3`, `0.9583 MRR` on a 12-case golden set).*
 
 ---
