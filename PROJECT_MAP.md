@@ -18,7 +18,7 @@
 ## Architectural Summary
 
 ## 1. Overview & Purpose
-**Local RAG** is a 100% offline, hybrid codebase explorer designed for low-end NVIDIA GPUs (e.g., RTX 2050 4GB VRAM). It maps repositories to find relevant code snippets without cloud API costs. It combines **semantic search** (Stage 1) with **local LLM summarization** (Stage 2) to answer queries like *"where is JWT authentication handled?"*.
+**Local RAG** is a 100% offline, hybrid codebase explorer designed for 4GB VRAM GPUs. It maps repositories to find relevant code snippets without cloud API costs. It combines **semantic search** (Stage 1) with **local LLM summarization** (Stage 2) to answer queries like *"where is JWT authentication handled?"*.
 
 ## 2. Tech Stack & Runtime
 | Component | Technology | Details |

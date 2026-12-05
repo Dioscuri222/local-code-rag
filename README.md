@@ -11,6 +11,8 @@ A **100% local codebase indexing & summarization tool** that maps repositories a
 
 ## Architecture (2-Stage Hybrid)
 
+![LocalRAG Architecture](assets/architecture_figcraft.png)
+
 1. **Stage 1 — Semantic + BM25 Hybrid Code Search (`scanner.py`, `indexer.py`)**
    - **Model:** `jina-embeddings-v2-base-code` (runs via Ollama `unclemusclez/jina-embeddings-v2-base-code`, PyTorch CUDA FP16 `jinaai/jina-embeddings-v2-base-code`, or offline lexical-hash fallback).
    - **Chunking:** AST-aware Python chunking (splits large classes per method as `ClassName.method_name`), comment/string-aware brace block chunking for JS/TS/Go/Rust/C-family, and non-truncating long-line splitting.
