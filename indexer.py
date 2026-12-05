@@ -20,7 +20,7 @@ except ImportError:
 
 from scanner import CodeChunk, RepoScanResult, scan_repository, scan_specific_files
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 DEFAULT_JINA_HF_MODEL = "jinaai/jina-embeddings-v2-base-code"
 DEFAULT_JINA_OLLAMA_MODEL = "unclemusclez/jina-embeddings-v2-base-code"
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
@@ -44,6 +44,8 @@ class SearchHit:
     hybrid_score: float
     symbol: str = ""
     bm25_rank: Optional[int] = None
+    modality: str = "code"
+    page: Optional[int] = None
 
 
 @dataclass
@@ -363,11 +365,14 @@ def init_db(conn: sqlite3.Connection) -> None:
             symbol TEXT NOT NULL DEFAULT '',
             content TEXT NOT NULL,
             file_hash TEXT NOT NULL,
-            embedding BLOB NOT NULL
+            embedding BLOB NOT NULL,
+            modality TEXT NOT NULL DEFAULT 'code',
+            page INTEGER
         );
         """
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file_path);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_modality ON chunks(modality);")
     conn.execute(
         """
         CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
@@ -398,7 +403,7 @@ def _needs_schema_migration(conn: sqlite3.Connection) -> bool:
         if not fts_exists:
             return True
         cols = {r[1] for r in conn.execute("PRAGMA table_info(chunks);").fetchall()}
-        if "symbol" not in cols:
+        if not {"symbol", "modality", "page"}.issubset(cols):
             return True
         return False
     except sqlite3.Error:
@@ -414,12 +419,11 @@ def _reset_schema_for_migration(conn: sqlite3.Connection) -> None:
 
 
 def format_chunk_for_embedding(chunk: CodeChunk) -> str:
+    loc = f"page {chunk.page}" if chunk.page is not None else f"lines {chunk.start_line}-{chunk.end_line}"
+    tag = f"[{chunk.modality}] " if chunk.modality != "code" else ""
     if chunk.symbol:
-        return (
-            f"File: {chunk.file_path} | Symbol: {chunk.symbol} "
-            f"(lines {chunk.start_line}-{chunk.end_line})\n{chunk.content}"
-        )
-    return f"File: {chunk.file_path} (lines {chunk.start_line}-{chunk.end_line})\n{chunk.content}"
+        return f"{tag}File: {chunk.file_path} | Symbol: {chunk.symbol} ({loc})\n{chunk.content}"
+    return f"{tag}File: {chunk.file_path} ({loc})\n{chunk.content}"
 
 
 def _get_git_head(repo_root: Path) -> Optional[str]:
@@ -520,8 +524,8 @@ def _insert_chunks_and_fts(
         cur = conn.execute(
             """
             INSERT INTO chunks
-            (file_path, abs_path, start_line, end_line, symbol, content, file_hash, embedding)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            (file_path, abs_path, start_line, end_line, symbol, content, file_hash, embedding, modality, page)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
                 c.file_path,
@@ -532,6 +536,8 @@ def _insert_chunks_and_fts(
                 c.content,
                 c.file_hash,
                 vectors[idx].tobytes(),
+                c.modality,
+                c.page,
             ),
         )
         conn.execute(
@@ -755,6 +761,7 @@ def search_repository(
     custom_db_path: Optional[str] = None,
     auto_index: bool = True,
     max_chunks_per_file: int = 2,
+    modality: Optional[str] = None,
 ) -> List[SearchHit]:
     if auto_index:
         index_repository(repo_path, backend=backend, custom_db_path=custom_db_path)
@@ -772,9 +779,15 @@ def search_repository(
             )
             conn = sqlite3.connect(str(db_path), timeout=30.0)
 
-        rows = conn.execute(
-            "SELECT id, file_path, abs_path, start_line, end_line, symbol, content, embedding FROM chunks;"
-        ).fetchall()
+        if modality:
+            rows = conn.execute(
+                "SELECT id, file_path, abs_path, start_line, end_line, symbol, content, embedding, modality, page FROM chunks WHERE modality = ?;",
+                (modality,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, file_path, abs_path, start_line, end_line, symbol, content, embedding, modality, page FROM chunks;"
+            ).fetchall()
 
         if not rows:
             return []
@@ -838,7 +851,7 @@ def search_repository(
 
     scored_candidates: List[SearchHit] = []
     for idx, row in enumerate(valid_rows):
-        chunk_id, file_path, abs_path, start_line, end_line, symbol, content, _ = row
+        chunk_id, file_path, abs_path, start_line, end_line, symbol, content, _, row_modality, row_page = row
         cid = int(chunk_id)
         sem_score = float(semantic_scores[idx])
         v_rank = vec_ranks[cid]
@@ -863,6 +876,8 @@ def search_repository(
                 hybrid_score=hybrid_score,
                 symbol=symbol or "",
                 bm25_rank=b_rank,
+                modality=row_modality or "code",
+                page=row_page,
             )
         )
 

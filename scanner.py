@@ -273,6 +273,8 @@ class CodeChunk:
     file_hash: str          # SHA-256 of the entire file
     symbol: str = ""        # Structural symbol name (function/class/section)
     truncated: bool = False  # True when content was cut by max_chars (text lost)
+    modality: str = "code"  # code | doc | table | equation | image
+    page: Optional[int] = None  # 1-based page/slide/sheet number for documents
 
 
 @dataclass
