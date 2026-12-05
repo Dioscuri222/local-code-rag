@@ -4,7 +4,7 @@
   <a href="https://huggingface.co/spaces/Dioscuri222/local-multimodal-rag" target="_blank">
     <img src="https://img.shields.io/badge/TRY%20IT%20OUT-HUGGING%20FACE%20SPACE-FFD21E?style=for-the-badge&logo=huggingface&logoColor=FFD21E&labelColor=1e2230" alt="Try It Out on Hugging Face Space" />
   </a>
-  <a href="https://github.com/Dioscuri222/local-code-rag" target="_blank">
+  <a href="https://github.com/Dioscuri222/local-multimodal-rag" target="_blank">
     <img src="https://img.shields.io/badge/PROJECT-GITHUB%20REPO-38BDF8?style=for-the-badge&logo=github&logoColor=white&labelColor=1e2230" alt="GitHub Repo" />
   </a>
   <a href="#architecture-multimodal-2-stage-hybrid--4gb-vram-handoff">
@@ -59,8 +59,8 @@ A **100% local codebase & multimodal document indexing tool** that maps reposito
 ## Quick Setup
 
 ```bash
-git clone https://github.com/Dioscuri222/local-code-rag.git
-cd local-code-rag
+git clone https://github.com/Dioscuri222/local-multimodal-rag.git
+cd local-multimodal-rag
 pip install -r requirements.txt
 
 # Pull local embedding, summarizer, and optional VLM models in Ollama
