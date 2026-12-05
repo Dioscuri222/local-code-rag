@@ -1,10 +1,10 @@
-# Local RAG - Hybrid Code & Multimodal Document Explorer
+# Local Multimodal RAG - Hybrid Code & Multimodal Document Explorer
 
 A **100% local codebase & multimodal document indexing tool** that maps repositories and retrieves relevant code, PDFs, Office documents, tables, LaTeX equations, and images without spending cloud AI tokens.
 
 > **Portfolio Guideline**
 > - *The Problem: AI coding assistants burn through cloud tokens and risk exposing private code/documents when scanning entire repositories from scratch, while heavy local LLMs and multimodal pipelines fail on entry-level laptops (4GB VRAM).*
-> - *Real-World Scenario: Imagine onboarding onto an unfamiliar repo containing 200+ source files alongside PDF specs, Excel benchmarks, PowerPoint decks, and architecture diagrams on a 4GB VRAM laptop. Instead of feeding raw files into cloud APIs, `LocalRAG` indexes both code and multimodal documents into a single SQLite v3 + FTS5 database, uses hybrid search (Jina Code Embeddings + BM25 fused via RRF with `modality` and `page` metadata) to pinpoint exact functions, tables, equations, or pages, and hands only those snippets to the coding agent via MCP (`local_rag_search` + `local_rag_read_range`).*
+> - *Real-World Scenario: Imagine onboarding onto an unfamiliar repo containing 200+ source files alongside PDF specs, Excel benchmarks, PowerPoint decks, and architecture diagrams on a 4GB VRAM laptop. Instead of feeding raw files into cloud APIs, `LocaMultimodallRAG` indexes both code and multimodal documents into a single SQLite v3 + FTS5 database, uses hybrid search (Jina Code Embeddings + BM25 fused via RRF with `modality` and `page` metadata) to pinpoint exact functions, tables, equations, or pages, and hands only those snippets to the coding agent via MCP (`local_rag_search` + `local_rag_read_range`).*
 > - *Key Engineering Highlights: AST/brace-aware code chunking, zip-bomb/pixel-bomb-guarded multimodal parsers (`PyMuPDF`, `python-docx`, `python-pptx`, `openpyxl`, `Pillow`), Markdown table & LaTeX `$$...$$` extraction, strict 4GB VRAM handoff across Ollama VLM (`qwen2.5vl:3b`), Jina embedder, and `Qwen3.5-4B Q4_K_M`, SHA-256 + `git diff` incremental auto-sync, optional PyO3 Rust accelerator (`1.52x` faster scan / `~27%` faster cosine scoring), and deterministic coverage + golden-set evaluation.*
 
 ---
