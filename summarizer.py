@@ -93,8 +93,14 @@ def summarize_search_hits(
         snippet = hit.content
         if len(snippet) > 1400:
             snippet = snippet[:1400] + "\n... [truncated]"
+        mod_bits = []
+        if hit.modality != "code":
+            mod_bits.append(hit.modality)
+        if hit.page is not None:
+            mod_bits.append(f"p.{hit.page}")
+        mod_tag = f" [{' | '.join(mod_bits)}]" if mod_bits else ""
         block = (
-            f"###Match #{i}: `{hit.file_path}` (Lines {hit.start_line}-{hit.end_line}, Score: {hit.hybrid_score})\n"
+            f"###Match #{i}: `{hit.file_path}`{mod_tag} (Lines {hit.start_line}-{hit.end_line}, Score: {hit.hybrid_score})\n"
             f"```\n{snippet}\n```"
         )
         if context_blocks and (total_chars + len(block)) > max_total_chars:

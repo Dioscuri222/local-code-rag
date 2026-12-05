@@ -49,8 +49,13 @@ TOOLS = [
                 },
                 "top_k": {
                     "type": "integer",
-                    "description": "Number of top code snippets to return (default: 5).",
+                    "description": "Number of top snippets to return (default: 5).",
                     "default": 5,
+                },
+                "modality": {
+                    "type": "string",
+                    "enum": ["code", "doc", "table", "equation", "image"],
+                    "description": "Optional modality filter (code, doc, table, equation, image).",
                 },
             },
             "required": ["repo_path", "query"],
@@ -201,15 +206,22 @@ def handle_tool_call(name: str, arguments: Dict[str, Any]) -> str:
         repo_path = arguments["repo_path"]
         query = arguments["query"]
         top_k = int(arguments.get("top_k", 5))
-        hits = search_repository(repo_path, query=query, top_k=top_k)
+        modality = arguments.get("modality")
+        hits = search_repository(repo_path, query=query, top_k=top_k, modality=modality)
         lines = []
         for idx, h in enumerate(hits, 1):
             sym_part = f" [{h.symbol}]" if h.symbol else ""
+            mod_bits = []
+            if h.modality != "code":
+                mod_bits.append(h.modality)
+            if h.page is not None:
+                mod_bits.append(f"p.{h.page}")
+            mod_part = f" [{' | '.join(mod_bits)}]" if mod_bits else ""
             lines.append(
-                f"### #{idx} `{h.file_path}` (lines {h.start_line}-{h.end_line}{sym_part}, score={h.hybrid_score})\n"
+                f"### #{idx} `{h.file_path}`{mod_part} (lines {h.start_line}-{h.end_line}{sym_part}, score={h.hybrid_score})\n"
                 f"```\n{h.content}\n```"
             )
-        return "\n\n".join(lines) if lines else "No matching code chunks found."
+        return "\n\n".join(lines) if lines else "No matching chunks found."
 
     if name == "local_rag_ask":
         repo_path = arguments["repo_path"]

@@ -90,14 +90,9 @@ DEFAULT_IGNORE_GLOBS: List[str] = [
     "*.db",
     "*.sqlite",
     "*.sqlite3",
-    "*.jpg",
-    "*.jpeg",
-    "*.png",
     "*.gif",
-    "*.webp",
     "*.ico",
     "*.svg",
-    "*.pdf",
     "*.zip",
     "*.tar",
     "*.gz",
@@ -110,6 +105,10 @@ DEFAULT_IGNORE_GLOBS: List[str] = [
     "*.ttf",
     "*.eot",
 ]
+
+DOCUMENT_EXTENSIONS: Set[str] = {".pdf", ".docx", ".pptx", ".xlsx"}
+IMAGE_EXTENSIONS: Set[str] = {".png", ".jpg", ".jpeg", ".webp"}
+MULTIMODAL_EXTENSIONS: Set[str] = DOCUMENT_EXTENSIONS | IMAGE_EXTENSIONS
 
 CODE_EXTENSIONS: Set[str] = {
     ".py",
@@ -792,17 +791,95 @@ def chunk_file_content(
         )
 
     if structural:
-        return structural
+        result_chunks = structural
+    else:
+        result_chunks = _sliding_line_chunks(
+            lines,
+            rel_path=rel_path,
+            abs_path=abs_path,
+            file_hash=file_hash,
+            max_lines=max_lines,
+            overlap_lines=overlap_lines,
+            max_chars=max_chars,
+        )
 
-    return _sliding_line_chunks(
-        lines,
-        rel_path=rel_path,
-        abs_path=abs_path,
-        file_hash=file_hash,
-        max_lines=max_lines,
-        overlap_lines=overlap_lines,
-        max_chars=max_chars,
+    if file_ext in {".md", ".mdx"}:
+        try:
+            from multimodal import extract_markdown_multimodal_chunks
+
+            mm_chunks, _ = extract_markdown_multimodal_chunks(
+                content=content,
+                rel_path=rel_path,
+                abs_path=abs_path,
+                file_hash=file_hash,
+                repo_root=Path(abs_path).parent,
+                max_chars=max_chars,
+            )
+            if mm_chunks:
+                result_chunks.extend(mm_chunks)
+        except Exception:
+            pass
+
+    return result_chunks
+
+
+def _scan_multimodal_file(
+    fpath: Path,
+    rel_posix: str,
+    ext: str,
+) -> Tuple[Optional[Tuple[ScannedFile, List[CodeChunk]]], Optional[str]]:
+    from multimodal import (
+        MAX_BINARY_FILE_BYTES,
+        parse_docx_file,
+        parse_image_file,
+        parse_pdf_file,
+        parse_pptx_file,
+        parse_xlsx_file,
     )
+
+    try:
+        stat = fpath.stat()
+        if stat.st_size == 0:
+            return None, "empty"
+        if stat.st_size > MAX_BINARY_FILE_BYTES:
+            return None, "too_large"
+        raw_bytes = fpath.read_bytes()
+    except OSError:
+        return None, "read_error"
+
+    file_hash = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        if ext == ".pdf":
+            chunks, _ = parse_pdf_file(fpath, rel_posix, file_hash)
+        elif ext == ".docx":
+            chunks = parse_docx_file(fpath, rel_posix, file_hash)
+        elif ext == ".pptx":
+            chunks = parse_pptx_file(fpath, rel_posix, file_hash)
+        elif ext == ".xlsx":
+            chunks = parse_xlsx_file(fpath, rel_posix, file_hash)
+        elif ext in IMAGE_EXTENSIONS:
+            chunks = [parse_image_file(fpath, rel_posix, file_hash)]
+        else:
+            return None, "unsupported_ext"
+    except ValueError:
+        return None, "read_error"
+    except Exception:
+        return None, "read_error"
+
+    if not chunks:
+        return None, "empty"
+
+    scanned = ScannedFile(
+        rel_path=rel_posix,
+        abs_path=str(fpath),
+        ext=ext,
+        size_bytes=stat.st_size,
+        line_count=sum(max(1, c.end_line) for c in chunks),
+        file_hash=file_hash,
+        content="",
+        is_entry_point=False,
+    )
+    return (scanned, chunks), None
 
 
 def scan_single_file(
@@ -826,6 +903,8 @@ def scan_single_file(
         return None, "ignored"
 
     ext = fpath.suffix.lower()
+    if ext in MULTIMODAL_EXTENSIONS:
+        return _scan_multimodal_file(fpath, rel_posix, ext)
     if ext not in CODE_EXTENSIONS and fname.lower() not in ALLOWED_SPECIAL_FILENAMES:
         return None, "unsupported_ext"
 
@@ -935,18 +1014,25 @@ def scan_repository(
                 result.record_skip("ignored", rel_posix)
                 continue
             ext = fpath.suffix.lower()
-            if ext not in CODE_EXTENSIONS and fname.lower() not in ALLOWED_SPECIAL_FILENAMES:
+            if (
+                ext not in CODE_EXTENSIONS
+                and ext not in MULTIMODAL_EXTENSIONS
+                and fname.lower() not in ALLOWED_SPECIAL_FILENAMES
+            ):
                 result.record_skip("unsupported_ext", rel_posix)
                 continue
             candidates.append((rel_posix, fpath, ext, fname))
 
-    if _rust_core is not None and candidates:
+    text_candidates = [c for c in candidates if c[2] not in MULTIMODAL_EXTENSIONS]
+    mm_candidates = [c for c in candidates if c[2] in MULTIMODAL_EXTENSIONS]
+
+    if _rust_core is not None and text_candidates:
         entry_lower = {n.lower() for n in ENTRY_POINT_NAMES}
         rust_rows = _rust_core.read_and_hash_files(
-            [str(c[1]) for c in candidates], max_file_size_bytes
+            [str(c[1]) for c in text_candidates], max_file_size_bytes
         )
         for (rel_posix, fpath, ext, fname), (status, size_bytes, file_hash, text) in zip(
-            candidates, rust_rows
+            text_candidates, rust_rows
         ):
             if status != "ok":
                 result.record_skip(status, rel_posix)
@@ -974,7 +1060,7 @@ def scan_repository(
             result.language_counts[scanned.ext] = result.language_counts.get(scanned.ext, 0) + 1
             result.chunks.extend(chunks)
     else:
-        for rel_posix, fpath, _, _ in candidates:
+        for rel_posix, fpath, _, _ in text_candidates:
             item, reason = scan_single_file(
                 root, fpath, gitignore_patterns, max_file_size_bytes, max_lines_per_chunk, overlap_lines
             )
@@ -985,5 +1071,15 @@ def scan_repository(
             result.files.append(scanned)
             result.language_counts[scanned.ext] = result.language_counts.get(scanned.ext, 0) + 1
             result.chunks.extend(chunks)
+
+    for rel_posix, fpath, ext, _ in mm_candidates:
+        item, reason = _scan_multimodal_file(fpath, rel_posix, ext)
+        if item is None:
+            result.record_skip(reason or "read_error", rel_posix)
+            continue
+        scanned, chunks = item
+        result.files.append(scanned)
+        result.language_counts[scanned.ext] = result.language_counts.get(scanned.ext, 0) + 1
+        result.chunks.extend(chunks)
 
     return result

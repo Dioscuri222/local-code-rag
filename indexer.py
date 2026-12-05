@@ -552,6 +552,7 @@ def index_repository(
     force_reindex: bool = False,
     custom_db_path: Optional[str] = None,
     batch_size: int = 16,
+    enable_vlm: bool = True,
 ) -> IndexStats:
     t0 = time.perf_counter()
     root = Path(repo_path).resolve()
@@ -627,6 +628,20 @@ def index_repository(
 
         backend_used = "cached (no changes)"
         if chunks_to_embed:
+            if enable_vlm:
+                img_chunks = [c for c in chunks_to_embed if c.modality == "image"]
+                if img_chunks:
+                    from multimodal import caption_images_batch
+
+                    captions = caption_images_batch(
+                        [{"image_source": Path(c.abs_path), "context": c.content} for c in img_chunks],
+                        unload_embedder_fn=unload_cached_embedder,
+                    )
+                    for c, cap in zip(img_chunks, captions):
+                        if cap:
+                            c.content = f"{c.content}\nVisual Description: {cap}"
+                            c.end_line = max(1, len(c.content.splitlines()))
+
             texts = [format_chunk_for_embedding(c) for c in chunks_to_embed]
             vectors = embedder.encode(texts, batch_size=batch_size)
             backend_used = embedder.active_backend or backend

@@ -226,17 +226,20 @@ def eval_cmd(
 
 @app.command("search")
 def search_cmd(
-    query: str = typer.Argument(..., help="Semantic or hybrid code search query"),
+    query: str = typer.Argument(..., help="Semantic or hybrid code/document search query"),
     repo: str = typer.Option(".", "--repo", "-r", help="Target repository path"),
-    top_k: int = typer.Option(5, "--top-k", "-k", help="Number of top code chunks to return"),
+    top_k: int = typer.Option(5, "--top-k", "-k", help="Number of top chunks to return"),
     backend: str = typer.Option("auto", "--backend", "-b", help="Embedding backend"),
+    modality: Optional[str] = typer.Option(
+        None, "--modality", "-m", help="Filter by modality: code, doc, table, equation, image"
+    ),
 ) -> None:
-    """Stage 1 Only: Fast semantic + hybrid code search returning ranked files and code chunks."""
+    """Stage 1 Only: Fast semantic + hybrid search returning ranked files and chunks."""
     repo_root = str(Path(repo).resolve())
-    hits = search_repository(repo_root, query=query, top_k=top_k, backend=backend)
+    hits = search_repository(repo_root, query=query, top_k=top_k, backend=backend, modality=modality)
 
     if not hits:
-        console.print("[yellow]No matching code chunks found.[/yellow]")
+        console.print("[yellow]No matching chunks found.[/yellow]")
         raise typer.Exit()
 
     console.print(
@@ -245,8 +248,14 @@ def search_cmd(
     for idx, hit in enumerate(hits, 1):
         ext = Path(hit.file_path).suffix.lstrip(".") or "text"
         sym_part = f" [{hit.symbol}]" if hit.symbol else ""
+        mod_bits = []
+        if hit.modality != "code":
+            mod_bits.append(hit.modality)
+        if hit.page is not None:
+            mod_bits.append(f"p.{hit.page}")
+        mod_part = f" [{' | '.join(mod_bits)}]" if mod_bits else ""
         header = (
-            f"#{idx} {hit.file_path}:{hit.start_line}-{hit.end_line}{sym_part} "
+            f"#{idx} {hit.file_path}:{hit.start_line}-{hit.end_line}{mod_part}{sym_part} "
             f"(hybrid={hit.hybrid_score:.4f}, semantic={hit.semantic_score:.4f})"
         )
         syntax = Syntax(
