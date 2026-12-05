@@ -351,3 +351,161 @@ def parse_pdf_file(
         doc.close()
 
     return chunks, image_refs
+
+
+def parse_docx_file(
+    path: Path,
+    rel_path: str,
+    file_hash: str,
+    max_chars: int = 3200,
+) -> List[CodeChunk]:
+    """Parse DOCX paragraphs and tables with zip-bomb validation."""
+    import docx
+
+    validate_binary_file(path)
+    validate_zip_archive(path)
+    abs_path = str(path.resolve())
+    document = docx.Document(abs_path)
+    chunks: List[CodeChunk] = []
+
+    paragraphs = [p.text.strip() for p in document.paragraphs if p.text and p.text.strip()]
+    if paragraphs:
+        chunks.extend(
+            _split_text_chunks(
+                "\n\n".join(paragraphs),
+                rel_path=rel_path,
+                abs_path=abs_path,
+                file_hash=file_hash,
+                symbol="docx_body",
+                modality="doc",
+                max_chars=max_chars,
+            )
+        )
+
+    for t_idx, table in enumerate(document.tables, 1):
+        rows = [[cell.text.strip() for cell in row.cells] for row in table.rows]
+        md_tbl = _format_rows_as_markdown_table(rows)
+        if md_tbl:
+            chunks.append(
+                CodeChunk(
+                    file_path=rel_path,
+                    abs_path=abs_path,
+                    start_line=1,
+                    end_line=max(1, len(md_tbl.splitlines())),
+                    content=md_tbl[:max_chars],
+                    file_hash=file_hash,
+                    symbol=f"docx_table_{t_idx}",
+                    truncated=len(md_tbl) > max_chars,
+                    modality="table",
+                )
+            )
+
+    return chunks
+
+
+def parse_pptx_file(
+    path: Path,
+    rel_path: str,
+    file_hash: str,
+    max_slides: int = 200,
+    max_chars: int = 3200,
+) -> List[CodeChunk]:
+    """Parse PPTX slide text and tables per slide with zip-bomb validation."""
+    from pptx import Presentation
+
+    validate_binary_file(path)
+    validate_zip_archive(path)
+    abs_path = str(path.resolve())
+    prs = Presentation(abs_path)
+    chunks: List[CodeChunk] = []
+
+    for s_idx, slide in enumerate(list(prs.slides)[:max_slides], 1):
+        texts: List[str] = []
+        t_idx = 0
+        for shape in slide.shapes:
+            if getattr(shape, "has_table", False):
+                t_idx += 1
+                rows = [[cell.text.strip() for cell in row.cells] for row in shape.table.rows]
+                md_tbl = _format_rows_as_markdown_table(rows)
+                if md_tbl:
+                    chunks.append(
+                        CodeChunk(
+                            file_path=rel_path,
+                            abs_path=abs_path,
+                            start_line=1,
+                            end_line=max(1, len(md_tbl.splitlines())),
+                            content=md_tbl[:max_chars],
+                            file_hash=file_hash,
+                            symbol=f"slide_{s_idx}_table_{t_idx}",
+                            truncated=len(md_tbl) > max_chars,
+                            modality="table",
+                            page=s_idx,
+                        )
+                    )
+            elif getattr(shape, "has_text_frame", False):
+                txt = (shape.text_frame.text or "").strip()
+                if txt:
+                    texts.append(txt)
+
+        if texts:
+            chunks.extend(
+                _split_text_chunks(
+                    "\n".join(texts),
+                    rel_path=rel_path,
+                    abs_path=abs_path,
+                    file_hash=file_hash,
+                    symbol=f"slide_{s_idx}",
+                    modality="doc",
+                    page=s_idx,
+                    max_chars=max_chars,
+                )
+            )
+
+    return chunks
+
+
+def parse_xlsx_file(
+    path: Path,
+    rel_path: str,
+    file_hash: str,
+    max_sheets: int = 30,
+    max_rows: int = 500,
+    max_cols: int = 50,
+    max_chars: int = 3200,
+) -> List[CodeChunk]:
+    """Parse XLSX sheets into Markdown table chunks with row/col and zip-bomb limits."""
+    import openpyxl
+
+    validate_binary_file(path)
+    validate_zip_archive(path)
+    abs_path = str(path.resolve())
+    chunks: List[CodeChunk] = []
+
+    wb = openpyxl.load_workbook(abs_path, read_only=True, data_only=True)
+    try:
+        for s_idx, sheet_name in enumerate(wb.sheetnames[:max_sheets], 1):
+            ws = wb[sheet_name]
+            rows: List[List[Any]] = []
+            for r_idx, row in enumerate(ws.iter_rows(max_row=max_rows, max_col=max_cols, values_only=True)):
+                if any(cell is not None and str(cell).strip() for cell in row):
+                    rows.append(list(row))
+                if r_idx + 1 >= max_rows:
+                    break
+            md_tbl = _format_rows_as_markdown_table(rows)
+            if md_tbl:
+                chunks.extend(
+                    _split_text_chunks(
+                        md_tbl,
+                        rel_path=rel_path,
+                        abs_path=abs_path,
+                        file_hash=file_hash,
+                        symbol=f"sheet_{sheet_name}",
+                        modality="table",
+                        page=s_idx,
+                        max_chars=max_chars,
+                    )
+                )
+    finally:
+        wb.close()
+
+    return chunks
