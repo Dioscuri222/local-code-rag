@@ -1,10 +1,17 @@
+import base64
+import io
+import os
 import re
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+
+import requests
 
 from scanner import CodeChunk
 
+DEFAULT_VLM_MODEL = os.environ.get("LOCAL_RAG_VLM_MODEL", "qwen2.5vl:3b")
+OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 MAX_BINARY_FILE_BYTES = 25 * 1024 * 1024
 MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024
 MAX_ZIP_RATIO = 100.0
@@ -509,3 +516,183 @@ def parse_xlsx_file(
         wb.close()
 
     return chunks
+
+
+def prepare_image_base64(
+    image_source: Union[Path, bytes],
+    max_dim: int = 1024,
+    max_pixels: int = MAX_IMAGE_PIXELS,
+) -> Tuple[str, Tuple[int, int]]:
+    """Validate, downscale if needed, and encode an image as JPEG base64."""
+    from PIL import Image
+
+    Image.MAX_IMAGE_PIXELS = max_pixels
+    if isinstance(image_source, Path):
+        img = open_safe_image(image_source, max_pixels=max_pixels)
+    else:
+        img = Image.open(io.BytesIO(image_source))
+        w, h = img.size
+        if w * h > max_pixels:
+            img.close()
+            raise ValueError(f"Image exceeds pixel limit ({w}x{h} > {max_pixels})")
+
+    try:
+        orig_size = img.size
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        elif img.mode == "L":
+            img = img.convert("RGB")
+        if max(img.size) > max_dim:
+            img.thumbnail((max_dim, max_dim))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+        return base64.b64encode(buf.getvalue()).decode("ascii"), orig_size
+    finally:
+        img.close()
+
+
+def _make_ollama_session() -> requests.Session:
+    session = requests.Session()
+    session.trust_env = False
+    return session
+
+
+def unload_ollama_model(
+    model: Optional[str] = None,
+    ollama_url: str = OLLAMA_BASE_URL,
+    session: Optional[requests.Session] = None,
+) -> None:
+    active_model = model or os.environ.get("LOCAL_RAG_VLM_MODEL", DEFAULT_VLM_MODEL)
+    sess = session or _make_ollama_session()
+    try:
+        sess.post(
+            f"{ollama_url.rstrip('/')}/api/generate",
+            json={"model": active_model, "prompt": "", "keep_alive": 0, "stream": False},
+            timeout=10,
+        )
+    except Exception:
+        pass
+
+
+def caption_images_batch(
+    items: List[Dict[str, Any]],
+    model: Optional[str] = None,
+    ollama_url: str = OLLAMA_BASE_URL,
+    unload_embedder_fn: Optional[Callable[[], None]] = None,
+    timeout: int = 90,
+    session: Optional[requests.Session] = None,
+) -> List[Optional[str]]:
+    """
+    Caption a batch of images with Ollama VLM under strict 4GB VRAM handoff:
+    1) unload embedder before first VLM call
+    2) short-circuit immediately if Ollama is offline or VLM model is not pulled (404)
+    3) evict VLM (keep_alive=0) after batch completes
+    """
+    if not items:
+        return []
+
+    active_model = model or os.environ.get("LOCAL_RAG_VLM_MODEL", DEFAULT_VLM_MODEL)
+    sess = session or _make_ollama_session()
+    results: List[Optional[str]] = [None] * len(items)
+    vlm_loaded = False
+
+    if unload_embedder_fn is not None:
+        unload_embedder_fn()
+
+    try:
+        for idx, item in enumerate(items):
+            src = item.get("image_source")
+            if src is None:
+                continue
+            try:
+                b64, _ = prepare_image_base64(src)
+            except Exception:
+                continue
+
+            context = (item.get("context") or "").strip()
+            prompt = (
+                "Describe this image concisely for technical search indexing: "
+                "include visible text, chart metrics, diagram labels, and layout."
+            )
+            if context:
+                prompt += f"\nSurrounding document context:\n{context[:400]}"
+
+            try:
+                resp = sess.post(
+                    f"{ollama_url.rstrip('/')}/api/generate",
+                    json={
+                        "model": active_model,
+                        "prompt": prompt,
+                        "images": [b64],
+                        "stream": False,
+                        "keep_alive": "2m",
+                        "options": {"temperature": 0.1, "num_predict": 256},
+                    },
+                    timeout=timeout,
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                # Short-circuit: Ollama offline or unreachable
+                break
+            except requests.RequestException:
+                continue
+
+            if resp.status_code == 404:
+                # Short-circuit: VLM model not pulled
+                break
+            if resp.status_code != 200:
+                continue
+
+            vlm_loaded = True
+            text = (resp.json().get("response") or "").strip()
+            if text:
+                results[idx] = text
+    finally:
+        if vlm_loaded:
+            unload_ollama_model(active_model, ollama_url=ollama_url, session=sess)
+
+    return results
+
+
+def parse_image_file(
+    path: Path,
+    rel_path: str,
+    file_hash: str,
+    caption: Optional[str] = None,
+    alt: str = "",
+    context: str = "",
+    page: Optional[int] = None,
+    max_chars: int = 3200,
+) -> CodeChunk:
+    """Create a searchable image chunk from VLM caption and/or safe metadata fallback."""
+    abs_path = str(path.resolve())
+    size_str = ""
+    try:
+        img = open_safe_image(path)
+        try:
+            size_str = f"{img.size[0]}x{img.size[1]}"
+        finally:
+            img.close()
+    except Exception:
+        pass
+
+    parts = [f"Image: {path.name}" + (f" ({size_str})" if size_str else "")]
+    if alt:
+        parts.append(f"Alt: {alt}")
+    if caption:
+        parts.append(f"Visual Description: {caption}")
+    elif context:
+        parts.append(f"Context: {context[:400]}")
+
+    content = "\n".join(parts)
+    return CodeChunk(
+        file_path=rel_path,
+        abs_path=abs_path,
+        start_line=1,
+        end_line=max(1, len(content.splitlines())),
+        content=content[:max_chars],
+        file_hash=file_hash,
+        symbol=path.stem,
+        truncated=len(content) > max_chars,
+        modality="image",
+        page=page,
+    )
