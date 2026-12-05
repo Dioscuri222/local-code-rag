@@ -1,29 +1,45 @@
-# Local RAG - Hybrid Codebase Explorer
+# Local RAG - Hybrid Code & Multimodal Document Explorer
 
-A **100% local codebase indexing & summarization tool** that maps repositories and finds relevant code snippets without spending cloud AI tokens.
+A **100% local codebase & multimodal document indexing tool** that maps repositories and retrieves relevant code, PDFs, Office documents, tables, LaTeX equations, and images without spending cloud AI tokens.
 
 > **Portfolio Guideline**
-> - *The Problem: AI coding assistants burn through cloud tokens and risk exposing private code when scanning entire repositories from scratch, while heavy local LLMs fail on entry-level laptops (4GB VRAM).*
-> - *Real-World Scenario: Imagine onboarding onto an unfamiliar 200-file repo on a 4GB VRAM laptop and needing to fix a bug without burning cloud API credits. Instead of letting the AI read dozens of files, `LocalRAG` maps the repo into `PROJECT_MAP.md`, uses hybrid search (Jina Code Embeddings + SQLite FTS5 BM25 fused via RRF) to pinpoint the exact function and line range, and hands only those snippets to the coding agent via MCP (`local_rag_search` + `local_rag_read_range`).*
-> - *Key Engineering Highlights: AST/brace-aware chunking, SHA-256 + `git diff` incremental auto-sync, hardware-aware VRAM handoff (`Qwen3.5-4B Q4_K_M`), optional PyO3 Rust accelerator (`1.52x` faster scan on 195 files / `~27%` faster cosine scoring), and measured retrieval evaluation (`100% Recall@3`, `0.9583 MRR` on a 12-case golden set).*
+> - *The Problem: AI coding assistants burn through cloud tokens and risk exposing private code/documents when scanning entire repositories from scratch, while heavy local LLMs and multimodal pipelines fail on entry-level laptops (4GB VRAM).*
+> - *Real-World Scenario: Imagine onboarding onto an unfamiliar repo containing 200+ source files alongside PDF specs, Excel benchmarks, PowerPoint decks, and architecture diagrams on a 4GB VRAM laptop. Instead of feeding raw files into cloud APIs, `LocalRAG` indexes both code and multimodal documents into a single SQLite v3 + FTS5 database, uses hybrid search (Jina Code Embeddings + BM25 fused via RRF with `modality` and `page` metadata) to pinpoint exact functions, tables, equations, or pages, and hands only those snippets to the coding agent via MCP (`local_rag_search` + `local_rag_read_range`).*
+> - *Key Engineering Highlights: AST/brace-aware code chunking, zip-bomb/pixel-bomb-guarded multimodal parsers (`PyMuPDF`, `python-docx`, `python-pptx`, `openpyxl`, `Pillow`), Markdown table & LaTeX `$$...$$` extraction, strict 4GB VRAM handoff across Ollama VLM (`qwen2.5vl:3b`), Jina embedder, and `Qwen3.5-4B Q4_K_M`, SHA-256 + `git diff` incremental auto-sync, optional PyO3 Rust accelerator (`1.52x` faster scan / `~27%` faster cosine scoring), and deterministic coverage + golden-set evaluation.*
 
 ---
 
-## Architecture (2-Stage Hybrid)
+## Architecture (Multimodal 2-Stage Hybrid + 4GB VRAM Handoff)
 
-![LocalRAG Architecture](assets/architecture_figcraft.png)
+```mermaid
+flowchart TD
+    A["Repository Files"] --> B["Code & Text Scanner<br/>(AST / Brace / Rust Fast-Path)"]
+    A --> C["Multimodal Parser (multimodal.py)<br/>PDF, DOCX, PPTX, XLSX, MD Tables/LaTeX, Images"]
+    C --> D["Security Guards<br/>(25MB Cap, Zip-Bomb Check, Pixel Cap, Repo Path Containment)"]
+    D --> E["Ollama VLM Captioner (Opt-In)<br/>qwen2.5vl:3b via LOCAL_RAG_VLM_MODEL<br/>Strict VRAM Handoff: Unload Embedder -> Caption -> keep_alive=0"]
+    B --> F["Stage 1: Jina Code Embedder<br/>(jina-embeddings-v2-base-code)"]
+    E --> F
+    F --> G["SQLite Schema v3 + FTS5<br/>(chunks: vector + BM25 + modality + page)"]
+    G --> H["Hybrid Retrieval<br/>(Cosine + BM25 RRF + Optional --modality Filter)"]
+    H --> I["CLI / MCP Agent<br/>(local_rag_search + local_rag_read_range)"]
+    H --> J["Stage 2: Local Summarizer<br/>(Unload Embedder -> Qwen3.5-4B Q4_K_M)"]
+```
 
-1. **Stage 1 — Semantic + BM25 Hybrid Code Search (`scanner.py`, `indexer.py`)**
-   - **Model:** `jina-embeddings-v2-base-code` (runs via Ollama `unclemusclez/jina-embeddings-v2-base-code`, PyTorch CUDA FP16 `jinaai/jina-embeddings-v2-base-code`, or offline lexical-hash fallback).
-   - **Chunking:** AST-aware Python chunking (splits large classes per method as `ClassName.method_name`), comment/string-aware brace block chunking for JS/TS/Go/Rust/C-family, and non-truncating long-line splitting.
-   - **Storage & Sync:** Incremental SQLite + FTS5 store (`data/<repo_name>_<hash>.db`) with SHA-256 change detection, git-fast incremental sync, and automatic sync on `search` (`auto_index=True`).
-   - **Scoring:** Vectorized cosine similarity fused with SQLite FTS5 BM25 via Reciprocal Rank Fusion (RRF), lexical bonus, and per-file diversification. Module-level embedder caching avoids reload thrashing between consecutive queries and unloads VRAM before Stage 2 LLM calls.
+1. **Stage 1 — Code + Multimodal Ingestion & Hybrid Search (`scanner.py`, `multimodal.py`, `indexer.py`)**
+   - **Code & Text:** AST-aware Python chunking (`ClassName.method_name`), comment/string-aware brace block chunking for JS/TS/Go/Rust/C-family, non-truncating long-line splitting, plus Markdown table (`modality="table"`) and block LaTeX `$$...$$` (`modality="equation"`) extraction.
+   - **Multimodal Documents:**
+     - **PDF (`.pdf`):** Page-numbered text (`modality="doc"`), structured Markdown tables via `PyMuPDF` `find_tables()` (`modality="table"`), LaTeX blocks (`modality="equation"`), and embedded image refs.
+     - **Office (`.docx`, `.pptx`, `.xlsx`):** Paragraphs, slide-numbered text/tables, and sheet-numbered tables with row/column caps.
+     - **Images (`.png`, `.jpg`, `.jpeg`, `.webp`):** Captioned via local Ollama VLM (`qwen2.5vl:3b` default, override via `LOCAL_RAG_VLM_MODEL`) with strict 4GB VRAM handoff (`unload_cached_embedder()` before VLM, `keep_alive: 0` eviction after batch) and safe metadata fallback when VLM is offline/uninstalled.
+   - **Security Guards:** 25 MB binary size limit, zip-bomb & archive path-traversal validation for Office files, Pillow pixel-bomb limit, and repo-root containment for Markdown image paths.
+   - **Storage & Sync:** Incremental SQLite **Schema v3** + FTS5 (`data/<repo_name>_<hash>.db`) storing `modality` (`code | doc | table | equation | image`) and `page` metadata, with SHA-256 change detection, git-fast incremental sync, and automatic sync on `search` (`auto_index=True`).
+   - **Scoring:** Vectorized cosine similarity fused with SQLite FTS5 BM25 via Reciprocal Rank Fusion (RRF), lexical bonus, per-file diversification, and optional `modality` filtering.
 
-2. **Stage 2 — Local Code Summarizer (`summarizer.py`)**
+2. **Stage 2 — Local Summarizer (`summarizer.py`)**
    - **Runtime:** Ollama (`http://127.0.0.1:11434`)
    - **Model:** `qwen3.5-4b-code:latest` / `hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M` (~2.7 GB VRAM footprint, configured with `think: false`, `num_ctx: 4096`, and context-budget guarding).
    - **Capabilities:**
-     - Synthesize concise answers with exact file and line citations from Stage 1 search hits (`ask`), with distinct handling for offline vs timeout errors.
+     - Synthesize concise answers with exact file, line, modality, and page citations from Stage 1 search hits (`ask`), with distinct handling for offline vs timeout errors.
      - Generate a comprehensive `PROJECT_MAP.md` summarizing repository architecture and entry points (`map`).
 
 ---
@@ -35,9 +51,10 @@ git clone https://github.com/Dioscuri222/local-code-rag.git
 cd local-code-rag
 pip install -r requirements.txt
 
-# Pull local embedding & summarizer models in Ollama
+# Pull local embedding, summarizer, and optional VLM models in Ollama
 ollama pull unclemusclez/jina-embeddings-v2-base-code
 ollama pull hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M
+ollama pull qwen2.5vl:3b   # Optional: local VLM for image captioning (override via LOCAL_RAG_VLM_MODEL)
 ```
 
 ---
@@ -53,8 +70,9 @@ python cli.py status
 # 2. Index a repository (incremental — caches vectors in data/)
 python cli.py index "/path/to/your/repo"
 
-# 3. Stage 1 Only: Fast semantic + hybrid code search
+# 3. Stage 1 Only: Fast semantic + hybrid search (optional --modality filter: code|doc|table|equation|image)
 python cli.py search "where are vector embeddings stored in SQLite?" --repo "/path/to/your/repo" --top-k 5
+python cli.py search "Q1 revenue breakdown" --repo "/path/to/your/repo" --modality table --top-k 3
 
 # 4. Stage 1 + Stage 2: Search code and summarize the answer with Qwen3.5-4B
 python cli.py ask "how does incremental indexing and lexical scoring work?" --repo "/path/to/your/repo"
