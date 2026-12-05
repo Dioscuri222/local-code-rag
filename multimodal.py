@@ -186,3 +186,168 @@ def extract_markdown_multimodal_chunks(
         i += 1
 
     return chunks, image_refs
+
+
+_LATEX_BLOCK_RE = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
+
+
+def _format_rows_as_markdown_table(rows: List[List[Any]]) -> str:
+    cleaned: List[List[str]] = []
+    for row in rows:
+        cells = [
+            " ".join(str(cell).split()).replace("|", "\\|") if cell is not None else ""
+            for cell in row
+        ]
+        if any(cells):
+            cleaned.append(cells)
+    if not cleaned:
+        return ""
+    width = max(len(r) for r in cleaned)
+    padded = [r + [""] * (width - len(r)) for r in cleaned]
+    header = "| " + " | ".join(padded[0]) + " |"
+    sep = "| " + " | ".join(["---"] * width) + " |"
+    body = ["| " + " | ".join(r) + " |" for r in padded[1:]]
+    return "\n".join([header, sep] + body)
+
+
+def _split_text_chunks(
+    text: str,
+    rel_path: str,
+    abs_path: str,
+    file_hash: str,
+    symbol: str,
+    modality: str = "doc",
+    page: Optional[int] = None,
+    max_chars: int = 3200,
+) -> List[CodeChunk]:
+    clean = text.strip()
+    if not clean:
+        return []
+    chunks: List[CodeChunk] = []
+    step = max(256, max_chars - 200)
+    idx = 0
+    part = 0
+    while idx < len(clean):
+        part += 1
+        piece = clean[idx : idx + max_chars].strip()
+        if piece:
+            sym = symbol if part == 1 else f"{symbol}_part{part}"
+            chunks.append(
+                CodeChunk(
+                    file_path=rel_path,
+                    abs_path=abs_path,
+                    start_line=1,
+                    end_line=max(1, len(piece.splitlines())),
+                    content=piece,
+                    file_hash=file_hash,
+                    symbol=sym,
+                    modality=modality,
+                    page=page,
+                )
+            )
+        if idx + max_chars >= len(clean):
+            break
+        idx += step
+    return chunks
+
+
+def parse_pdf_file(
+    path: Path,
+    rel_path: str,
+    file_hash: str,
+    max_pages: int = 200,
+    max_images: int = 20,
+    max_chars: int = 3200,
+) -> Tuple[List[CodeChunk], List[Dict[str, Any]]]:
+    """Parse PDF text, tables, LaTeX blocks, and embedded image references."""
+    import pymupdf
+
+    validate_binary_file(path)
+    abs_path = str(path.resolve())
+    chunks: List[CodeChunk] = []
+    image_refs: List[Dict[str, Any]] = []
+
+    doc = pymupdf.open(abs_path)
+    try:
+        total_pages = min(len(doc), max_pages)
+        for p_idx in range(total_pages):
+            page = doc[p_idx]
+            page_num = p_idx + 1
+            page_text = (page.get_text("text") or "").strip()
+
+            if page_text:
+                chunks.extend(
+                    _split_text_chunks(
+                        page_text,
+                        rel_path=rel_path,
+                        abs_path=abs_path,
+                        file_hash=file_hash,
+                        symbol=f"page_{page_num}",
+                        modality="doc",
+                        page=page_num,
+                        max_chars=max_chars,
+                    )
+                )
+                for eq_idx, m in enumerate(_LATEX_BLOCK_RE.finditer(page_text), 1):
+                    eq = f"$$\n{m.group(1).strip()}\n$$"
+                    chunks.append(
+                        CodeChunk(
+                            file_path=rel_path,
+                            abs_path=abs_path,
+                            start_line=1,
+                            end_line=max(1, len(eq.splitlines())),
+                            content=eq[:max_chars],
+                            file_hash=file_hash,
+                            symbol=f"page_{page_num}_equation_{eq_idx}",
+                            truncated=len(eq) > max_chars,
+                            modality="equation",
+                            page=page_num,
+                        )
+                    )
+
+            # Extract structured tables if supported by PyMuPDF version
+            if hasattr(page, "find_tables"):
+                try:
+                    finder = page.find_tables()
+                    for t_idx, tbl in enumerate(getattr(finder, "tables", []), 1):
+                        md_tbl = _format_rows_as_markdown_table(tbl.extract())
+                        if md_tbl:
+                            chunks.append(
+                                CodeChunk(
+                                    file_path=rel_path,
+                                    abs_path=abs_path,
+                                    start_line=1,
+                                    end_line=max(1, len(md_tbl.splitlines())),
+                                    content=md_tbl[:max_chars],
+                                    file_hash=file_hash,
+                                    symbol=f"page_{page_num}_table_{t_idx}",
+                                    truncated=len(md_tbl) > max_chars,
+                                    modality="table",
+                                    page=page_num,
+                                )
+                            )
+                except Exception:
+                    pass
+
+            # Collect embedded image refs (bytes extracted lazily during VLM captioning)
+            if len(image_refs) < max_images:
+                seen_xrefs = set()
+                for img_info in page.get_images(full=True):
+                    xref = int(img_info[0])
+                    if xref in seen_xrefs:
+                        continue
+                    seen_xrefs.add(xref)
+                    image_refs.append(
+                        {
+                            "pdf_path": path.resolve(),
+                            "xref": xref,
+                            "page": page_num,
+                            "context": page_text[:400],
+                        }
+                    )
+                    if len(image_refs) >= max_images:
+                        break
+    finally:
+        doc.close()
+
+    return chunks, image_refs
