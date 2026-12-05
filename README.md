@@ -1,5 +1,29 @@
 # Local Multimodal RAG - Hybrid Code & Multimodal Document Explorer
 
+<p align="center">
+  <a href="https://huggingface.co/spaces/Dioscuri222/local-multimodal-rag" target="_blank">
+    <img src="https://img.shields.io/badge/TRY%20IT%20OUT-HUGGING%20FACE%20SPACE-FFD21E?style=for-the-badge&logo=huggingface&logoColor=FFD21E&labelColor=1e2230" alt="Try It Out on Hugging Face Space" />
+  </a>
+  <a href="https://github.com/Dioscuri222/local-code-rag" target="_blank">
+    <img src="https://img.shields.io/badge/PROJECT-GITHUB%20REPO-38BDF8?style=for-the-badge&logo=github&logoColor=white&labelColor=1e2230" alt="GitHub Repo" />
+  </a>
+  <a href="#architecture-multimodal-2-stage-hybrid--4gb-vram-handoff">
+    <img src="https://img.shields.io/badge/ENGINE-SQLITE%20FTS5%20%2B%20RRF-34D399?style=for-the-badge&logo=sqlite&logoColor=34D399&labelColor=1e2230" alt="SQLite FTS5 + RRF" />
+  </a>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/PYTHON-3.10%2B-6EE7B7?style=for-the-badge&logo=python&logoColor=white&labelColor=1e2230" alt="Python 3.10+" />
+  <img src="https://img.shields.io/badge/ZEROGPU-GRADIO%205-FB7185?style=for-the-badge&logo=gradio&logoColor=white&labelColor=1e2230" alt="ZeroGPU Gradio 5" />
+  <img src="https://img.shields.io/badge/MCP%20SERVER-READY-A78BFA?style=for-the-badge&logo=anthropic&logoColor=white&labelColor=1e2230" alt="MCP Server Ready" />
+</p>
+
+<p align="center">
+  <a href="https://huggingface.co/spaces/Dioscuri222/local-multimodal-rag" target="_blank">
+    <img src="https://img.shields.io/badge/%F0%9F%9A%80%20LIVE%20DEMO-LAUNCH%20ZEROGPU%20SPACE-38BDF8?style=for-the-badge&labelColor=1e2230" alt="Launch ZeroGPU Space" />
+  </a>
+</p>
+
 A **100% local codebase & multimodal document indexing tool** that maps repositories and retrieves relevant code, PDFs, Office documents, tables, LaTeX equations, and images without spending cloud AI tokens.
 
 > **Portfolio Guideline**
@@ -11,19 +35,7 @@ A **100% local codebase & multimodal document indexing tool** that maps reposito
 
 ## Architecture (Multimodal 2-Stage Hybrid + 4GB VRAM Handoff)
 
-```mermaid
-flowchart TD
-    A["Repository Files"] --> B["Code & Text Scanner<br/>(AST / Brace / Rust Fast-Path)"]
-    A --> C["Multimodal Parser (multimodal.py)<br/>PDF, DOCX, PPTX, XLSX, MD Tables/LaTeX, Images"]
-    C --> D["Security Guards<br/>(25MB Cap, Zip-Bomb Check, Pixel Cap, Repo Path Containment)"]
-    D --> E["Ollama VLM Captioner (Opt-In)<br/>qwen2.5vl:3b via LOCAL_RAG_VLM_MODEL<br/>Strict VRAM Handoff: Unload Embedder -> Caption -> keep_alive=0"]
-    B --> F["Stage 1: Jina Code Embedder<br/>(jina-embeddings-v2-base-code)"]
-    E --> F
-    F --> G["SQLite Schema v3 + FTS5<br/>(chunks: vector + BM25 + modality + page)"]
-    G --> H["Hybrid Retrieval<br/>(Cosine + BM25 RRF + Optional --modality Filter)"]
-    H --> I["CLI / MCP Agent<br/>(local_rag_search + local_rag_read_range)"]
-    H --> J["Stage 2: Local Summarizer<br/>(Unload Embedder -> Qwen3.5-4B Q4_K_M)"]
-```
+![LocalRAG Multimodal Architecture](assets/architecture_multimodal.png)
 
 1. **Stage 1 — Code + Multimodal Ingestion & Hybrid Search (`scanner.py`, `multimodal.py`, `indexer.py`)**
    - **Code & Text:** AST-aware Python chunking (`ClassName.method_name`), comment/string-aware brace block chunking for JS/TS/Go/Rust/C-family, non-truncating long-line splitting, plus Markdown table (`modality="table"`) and block LaTeX `$$...$$` (`modality="equation"`) extraction.
